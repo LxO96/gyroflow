@@ -29,6 +29,7 @@ MenuItem {
         if (typeof f.halation !== "undefined") haloCb.checked = !!f.halation;
         if (typeof f.grain_amount !== "undefined") grainSlider.value = +f.grain_amount;
         if (typeof f.halation_amount !== "undefined") haloSlider.value = +f.halation_amount;
+        if (typeof f.tone_amount !== "undefined") toneSlider.value = +f.tone_amount;
     }
 
     Label {
@@ -77,6 +78,16 @@ MenuItem {
 
     CheckBox { id: toneCb; visible: root.filmOn; text: qsTr("Tone & colour"); checked: true; onCheckedChanged: controller.set_film_flag("tone", checked);
                tooltip: qsTr("Re-develop the grade with the stock's curve and colour. Off keeps your grade and adds only grain and halation."); }
+    Label {
+        text: qsTr("Tone strength");
+        visible: root.filmOn && toneCb.checked;
+        SliderWithField {
+            id: toneSlider;
+            width: parent.width;
+            from: 0; to: 100; value: 0.5; defaultValue: 0.5; scaler: 100.0; unit: "%"; precision: 0;
+            onValueChanged: controller.set_film_param("tone_amount", value);
+        }
+    }
     CheckBox { id: grainCb; visible: root.filmOn; text: qsTr("Grain"); checked: true; onCheckedChanged: controller.set_film_flag("grain", checked); }
     CheckBox { id: haloCb; visible: root.filmOn; text: qsTr("Halation"); checked: true; onCheckedChanged: controller.set_film_flag("halation", checked);
                tooltip: qsTr("A red glow around clipped highlights, from light reflecting off the film base."); }

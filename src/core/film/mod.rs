@@ -45,9 +45,11 @@ pub struct FilmSettings {
     pub grain_amount: f64,
     /// 0..1.
     pub halation_amount: f64,
+    /// 0..1: how much of the stock's tone curve and colour replaces the grade's own.
+    pub tone_amount: f64,
 }
 impl Default for FilmSettings {
-    fn default() -> Self { Self { stock: None, format: FilmFormat::Mm35, tone: true, grain: true, halation: true, grain_amount: 1.0, halation_amount: 0.5 } }
+    fn default() -> Self { Self { stock: None, format: FilmFormat::Mm35, tone: true, grain: true, halation: true, grain_amount: 1.0, halation_amount: 0.5, tone_amount: 0.5 } }
 }
 impl FilmSettings {
     pub fn set_param(&mut self, name: &str, v: f64) -> bool {
@@ -55,6 +57,7 @@ impl FilmSettings {
         match name {
             "grain_amount" => self.grain_amount = v.clamp(0.0, 2.0),
             "halation_amount" => self.halation_amount = v.clamp(0.0, 1.0),
+            "tone_amount" => self.tone_amount = v.clamp(0.0, 1.0),
             _ => return false,
         }
         true
@@ -70,7 +73,7 @@ impl FilmSettings {
             "stock": self.stock.clone().unwrap_or_else(|| "off".into()),
             "format": self.format.id(),
             "tone": self.tone, "grain": self.grain, "halation": self.halation,
-            "grain_amount": self.grain_amount, "halation_amount": self.halation_amount,
+            "grain_amount": self.grain_amount, "halation_amount": self.halation_amount, "tone_amount": self.tone_amount,
         })
     }
     /// Missing keys keep their current value; out-of-range values are clamped.
@@ -78,7 +81,7 @@ impl FilmSettings {
         if let Some(s) = v.get("stock").and_then(|x| x.as_str()) { self.set_stock(s); }
         if let Some(f) = v.get("format").and_then(|x| x.as_str()).and_then(FilmFormat::from_id) { self.format = f; }
         for k in ["tone", "grain", "halation"] { if let Some(b) = v.get(k).and_then(|x| x.as_bool()) { self.set_flag(k, b); } }
-        for k in ["grain_amount", "halation_amount"] { if let Some(x) = v.get(k).and_then(|x| x.as_f64()) { self.set_param(k, x); } }
+        for k in ["grain_amount", "halation_amount", "tone_amount"] { if let Some(x) = v.get(k).and_then(|x| x.as_f64()) { self.set_param(k, x); } }
     }
 }
 
@@ -92,7 +95,8 @@ impl FilmContext {
         let stock = stocks::stock(settings.stock.as_deref()?)?;
         let grain = settings.grain && settings.grain_amount > 0.0;
         let halo = settings.halation && settings.halation_amount > 0.0 && stock.halation.gain > 0.0;
-        if !(settings.tone || grain || halo) || export_short == 0 { return None; }
+        let tone = settings.tone && settings.tone_amount > 0.0;
+        if !(tone || grain || halo) || export_short == 0 { return None; }
         Some(Self { settings, export_short, fps, seed: noise::fnv1a_utf16(file_name) })
     }
 
@@ -105,8 +109,10 @@ impl FilmContext {
         let p = (buf_w.min(buf_h) as f64 / d).min(1.0);
         let mut fp = FilmParams { max_value, inv_p: (1.0 / p) as f32, ..Default::default() };
 
-        if s.tone {
+        if s.tone && s.tone_amount > 0.0 {
             fp.flags |= FLAG_TONE;
+            let t = s.tone_amount.clamp(0.0, 1.0);
+            fp.tone_mix = t as f32;
             let fit = curve::fit_curve(stock);
             fp.fit_b = fit.b as f32; fp.fit_s = fit.s as f32; fp.fit_umin_a = fit.u_min_a as f32;
             for i in 0..3 {
@@ -114,10 +120,19 @@ impl FilmContext {
                 let range = l.u_max - l.u_min;
                 fp.log_e0[i] = l.log_e0 as f32; fp.k[i] = (4.0 * l.gamma / range) as f32;
                 fp.u_min[i] = l.u_min as f32; fp.range[i] = range as f32;
-                for j in 0..3 { fp.sens[i][j] = stock.sensitivity[i * 3 + j] as f32; fp.cross[i][j] = stock.crosstalk[i * 3 + j] as f32; }
+                for j in 0..3 {
+                    fp.sens[i][j] = stock.sensitivity[i * 3 + j] as f32;
+                    // Crosstalk fades to identity with the tone amount, like the curve.
+                    let id = if i == j { 1.0 } else { 0.0 };
+                    fp.cross[i][j] = (id + t * (stock.crosstalk[i * 3 + j] - id)) as f32;
+                }
             }
         }
-        if stock.bw { fp.flags |= FLAG_BW; }
+        if stock.bw {
+            // B&W stays monochrome whatever the tone settings: the kernels take luma with row 0.
+            fp.flags |= FLAG_BW;
+            for j in 0..3 { fp.sens[0][j] = stock.sensitivity[j] as f32; }
+        }
         if s.grain && s.grain_amount > 0.0 {
             fp.flags |= FLAG_GRAIN;
             let scale = grain::quantize_scale(d / REF_SHORT_PX * REF_SHORT_MM / gate);
@@ -287,7 +302,7 @@ mod tests {
         assert!((halation_radius(5100.0, 24.0) - 40.8).abs() < 0.1);
     }
     fn ctx(stock: &str) -> FilmContext {
-        let s = FilmSettings { stock: Some(stock.into()), ..Default::default() };
+        let s = FilmSettings { stock: Some(stock.into()), tone_amount: 1.0, ..Default::default() };
         FilmContext::new(s, 256, 25.0, "C0001.MP4").unwrap()
     }
     fn grey(w: usize, h: usize, v: f32) -> Vec<[f32; 4]> { vec![[v, v, v, 1.0]; w * h] }
@@ -347,12 +362,38 @@ mod tests {
     fn p_z(c: &FilmContext, buf_short: usize) -> f64 { let p = (buf_short as f64 / c.export_short as f64).min(1.0); if p >= 1.0 { 1.0 } else { grain::quantize_scale(p) } }
 
     #[test]
+    fn bw_stays_monochrome_at_any_tone_strength() {
+        let src: Vec<[f32; 4]> = (0..32 * 32).map(|i| { let v = (i % 32) as f32 / 31.0; [v, 0.5 * v, 1.0 - v, 1.0] }).collect();
+        for (tone, t) in [(true, 1.0), (true, 0.5), (true, 0.0), (false, 1.0)] {
+            let s = FilmSettings { stock: Some("classic400bw".into()), tone, tone_amount: t, halation_amount: 1.0, ..Default::default() };
+            let o = reference::render(&src, 32, 32, &FilmContext::new(s, 32, 25.0, "x").unwrap().frame_params(32, 32, 0, 1.0));
+            for px in &o { assert!((px[0] - px[1]).abs() < 1e-6 && (px[1] - px[2]).abs() < 1e-6, "tone {tone} {t}: {px:?}"); }
+        }
+    }
+
+    #[test]
     fn bw_grain_stays_neutral() {
         let s = FilmSettings { stock: Some("classic400bw".into()), tone: false, halation: false, ..Default::default() };
         let c = FilmContext::new(s, 64, 25.0, "x").unwrap();
         for px in reference::render(&grey(64, 64, 0.4), 64, 64, &c.frame_params(64, 64, 0, 1.0)) {
             assert!(px[0] == px[1] && px[1] == px[2], "B&W grain tinted a pixel: {px:?}");
         }
+    }
+
+    #[test]
+    fn tone_amount_blends_toward_the_grade() {
+        let src: Vec<[f32; 4]> = (0..32 * 32).map(|i| { let v = (i % 32) as f32 / 31.0; [v, 0.5 * v, 1.0 - v, 1.0] }).collect();
+        let r = |t: f64, tone: bool| {
+            let s = FilmSettings { stock: Some("golden200".into()), tone, tone_amount: t, grain: false, halation_amount: 0.0, ..Default::default() };
+            FilmContext::new(s, 32, 25.0, "x").map(|c| reference::render(&src, 32, 32, &c.frame_params(32, 32, 0, 1.0)))
+        };
+        // Zero amount does nothing, like tone off.
+        assert!(r(0.0, true).is_none());
+        let (full, half) = (r(1.0, true).unwrap(), r(0.5, true).unwrap());
+        let dev = |o: &[[f32; 4]]| src.iter().zip(o).map(|(s, o)| (0..3).map(|i| (o[i] - s[i]).abs() as f64).sum::<f64>()).sum::<f64>();
+        // Curve and crosstalk are each blended, so half strength lands near half the departure.
+        let ratio = dev(&half) / dev(&full);
+        assert!((0.35..0.65).contains(&ratio), "{ratio}");
     }
 
     #[test]

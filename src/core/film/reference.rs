@@ -98,13 +98,19 @@ pub fn render(src: &[[f32; 4]], w: usize, h: usize, p: &FilmParams) -> Vec<[f32;
             let hv = sample_halo(field, p, (x as f32 + 0.5) / f, (y as f32 + 0.5) / f);
             for i in 0..3 { lin[i] += p.halo_strength * hv * p.halo_tint[i]; }
         }
+        if bw {
+            let l = p.sens[0][0] * lin[0] + p.sens[0][1] * lin[1] + p.sens[0][2] * lin[2];
+            lin = [l; 3];
+        }
         let mut u = [0f32; 3];
         if p.flags & FLAG_TONE != 0 {
             for i in 0..3 {
                 let e = p.sens[i][0] * lin[0] + p.sens[i][1] * lin[1] + p.sens[i][2] * lin[2];
                 let log_e = e.max(1e-5).log10() + p.fit_b;
                 let d = p.u_min[i] + p.range[i] / (1.0 + (-p.k[i] * (log_e - p.log_e0[i])).exp());
-                u[i] = p.fit_umin_a + p.fit_s * (d - p.fit_umin_a);
+                let film = p.fit_umin_a + p.fit_s * (d - p.fit_umin_a);
+                let plain = encode(lin[i].max(0.0));
+                u[i] = plain + p.tone_mix * (film - plain);
             }
         } else {
             for i in 0..3 { u[i] = encode(lin[i].max(0.0)); }

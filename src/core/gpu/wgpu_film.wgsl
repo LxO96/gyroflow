@@ -7,7 +7,7 @@ struct FilmParams {
     halo_f: i32, halo_w: i32, halo_h: i32, halo_radius: i32,
     grain_radius: i32, max_value: f32, grain_k: f32, grain_sigma: f32,
     halo_sigma: f32, halo_strength: f32, inv_p: f32, fit_b: f32,
-    fit_s: f32, fit_umin_a: f32, pad0: f32, pad1: f32,
+    fit_s: f32, fit_umin_a: f32, tone_mix: f32, pad1: f32,
     seeds: vec4<u32>,
     halo_tint: vec4<f32>, log_e0: vec4<f32>, k: vec4<f32>, u_min: vec4<f32>, range: vec4<f32>,
     sens: array<vec4<f32>, 3>,
@@ -122,13 +122,18 @@ fn film_apply(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<SCALAR> {
         let f = f32(p.halo_f);
         lin = lin + p.halo_strength * sample_halo((f32(x) + 0.5) / f, (f32(y) + 0.5) / f) * p.halo_tint.xyz;
     }
+    if ((p.flags & FILM_BW) != 0u) {
+        lin = vec3<f32>(dot(p.sens[0].xyz, lin));
+    }
     var u = vec3<f32>(0.0);
     for (var i = 0; i < 3; i = i + 1) {
         if ((p.flags & FILM_TONE) != 0u) {
             let e = dot(p.sens[i].xyz, lin);
             let log_e = log(max(e, 1e-5)) / log(10.0) + p.fit_b;
             let d = p.u_min[i] + p.range[i] / (1.0 + exp(-p.k[i] * (log_e - p.log_e0[i])));
-            u[i] = p.fit_umin_a + p.fit_s * (d - p.fit_umin_a);
+            let film = p.fit_umin_a + p.fit_s * (d - p.fit_umin_a);
+            let plain = enc(max(lin[i], 0.0));
+            u[i] = plain + p.tone_mix * (film - plain);
         } else {
             u[i] = enc(max(lin[i], 0.0));
         }

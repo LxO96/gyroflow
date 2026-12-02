@@ -16,7 +16,9 @@ pub struct FilmParams {
     pub halo_f: i32, pub halo_w: i32, pub halo_h: i32, pub halo_radius: i32,
     pub grain_radius: i32, pub max_value: f32, pub grain_k: f32, pub grain_sigma: f32,
     pub halo_sigma: f32, pub halo_strength: f32, pub inv_p: f32, pub fit_b: f32,
-    pub fit_s: f32, pub fit_umin_a: f32, pub _pad0: f32, pub _pad1: f32,
+    pub fit_s: f32, pub fit_umin_a: f32,
+    /// 0..1: blend from the grade's own sRGB tone (0) to the stock's curve (1).
+    pub tone_mix: f32, pub _pad1: f32,
     pub seeds: [u32; 4],
     pub halo_tint: [f32; 4],
     pub log_e0: [f32; 4],

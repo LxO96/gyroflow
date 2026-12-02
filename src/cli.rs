@@ -139,6 +139,10 @@ struct Opts {
     #[argh(option)]
     film_halation: Option<f64>,
 
+    /// film tone strength, 0.0 (keep the grade) to 1.0 (full stock curve)
+    #[argh(option)]
+    film_tone: Option<f64>,
+
     /// keep the grade's own tone and colour (film grain and halation only)
     #[argh(switch)]
     film_no_tone: bool,
@@ -294,6 +298,7 @@ pub fn run(open_file: &mut String, open_preset: &mut String, open_files: &mut Ve
             }
             if let Some(v) = opts.film_grain    { film.insert("grain_amount".into(),    v.into()); }
             if let Some(v) = opts.film_halation { film.insert("halation_amount".into(), v.into()); }
+            if let Some(v) = opts.film_tone     { film.insert("tone_amount".into(),     v.into()); }
             if opts.film_no_tone { film.insert("tone".into(), false.into()); }
             push_preset_section(open_preset, &mut presets, "film", film);
         }

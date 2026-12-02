@@ -8,7 +8,7 @@ typedef struct {
     int halo_f, halo_w, halo_h, halo_radius;
     int grain_radius; float max_value, grain_k, grain_sigma;
     float halo_sigma, halo_strength, inv_p, fit_b;
-    float fit_s, fit_umin_a, pad0, pad1;
+    float fit_s, fit_umin_a, tone_mix, pad1;
     uint4 seeds;
     float4 halo_tint, log_e0, k, u_min, range;
     float4 sens[3];
@@ -120,6 +120,10 @@ __kernel void film_apply(__global const uchar *src, __global const float4 *g1, _
         lin[1] += p->halo_strength * hv * p->halo_tint.y;
         lin[2] += p->halo_strength * hv * p->halo_tint.z;
     }
+    if (p->flags & FILM_BW) {
+        float l = p->sens[0].x * lin[0] + p->sens[0].y * lin[1] + p->sens[0].z * lin[2];
+        lin[0] = l; lin[1] = l; lin[2] = l;
+    }
     float u[3];
     float lE0[3] = { p->log_e0.x, p->log_e0.y, p->log_e0.z }, kk[3] = { p->k.x, p->k.y, p->k.z };
     float um[3] = { p->u_min.x, p->u_min.y, p->u_min.z }, rg[3] = { p->range.x, p->range.y, p->range.z };
@@ -128,7 +132,9 @@ __kernel void film_apply(__global const uchar *src, __global const float4 *g1, _
             float e = p->sens[i].x * lin[0] + p->sens[i].y * lin[1] + p->sens[i].z * lin[2];
             float logE = log10(max(e, 1e-5f)) + p->fit_b;
             float d = um[i] + rg[i] / (1.0f + exp(-kk[i] * (logE - lE0[i])));
-            u[i] = p->fit_umin_a + p->fit_s * (d - p->fit_umin_a);
+            float film = p->fit_umin_a + p->fit_s * (d - p->fit_umin_a);
+            float plain = srgb_enc(max(lin[i], 0.0f));
+            u[i] = plain + p->tone_mix * (film - plain);
         } else {
             u[i] = srgb_enc(max(lin[i], 0.0f));
         }
