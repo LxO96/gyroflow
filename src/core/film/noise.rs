@@ -4,6 +4,8 @@
 
 /// Salt of the per-pixel noise hash: `hash4(x, y, layer_seed, NOISE_SALT)`.
 pub const NOISE_SALT: u32 = 0x3C6E_F372;
+/// Salt of the fine (dye-cloud) field, independent of the clump field.
+pub const FINE_SALT: u32 = 0x9E37_79B9;
 
 pub fn pcg(v: u32) -> u32 {
     let state = v.wrapping_mul(747796405).wrapping_add(2891336453);

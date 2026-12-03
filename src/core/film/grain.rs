@@ -112,6 +112,67 @@ pub fn calibrate_noise_sigma(target: f64) -> f64 {
 /// Scales are cached at 1/8-octave steps.
 pub fn quantize_scale(v: f64) -> f64 { 2f64.powf((8.0 * v.log2()).round() / 8.0) }
 
+/// Area of the 48 µm aperture RMS granularity is measured through, µm².
+pub const RMS_APERTURE_UM2: f64 = std::f64::consts::PI * 24.0 * 24.0;
+/// Display value per unit of density: grain is added in display space (0..1).
+pub const U_PER_DENSITY: f64 = 1.0;
+/// Share of the grain's variance in the clumps; the rest is fine dye-cloud detail.
+pub const CLUMP_SHARE: f64 = 0.6;
+/// Correlation of grain between the colour layers. Stacked layers are exposed and scanned
+/// together, so most grain reads as brightness; fully independent layers give colour blotches.
+pub const LAYER_CORRELATION: f64 = 0.75;
+/// The fine field is blurred with a 2-D kernel in one pass, so it stays small.
+pub const MAX_FINE_RADIUS: usize = 2;
+const FWHM_PER_SIGMA: f64 = 2.354_820_045;
+
+/// What a render needs to draw a stock's grain at `pitch_um` µm of film per render pixel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GrainPlan {
+    pub clump_sigma: f64, pub clump_radius: usize, pub clump_norm: f64,
+    pub fine_sigma: f64, pub fine_radius: usize, pub fine_norm: f64,
+    /// Grain std at mid grey, in display units, before the user's amount.
+    pub amplitude: f64,
+    /// Expected lag-1 correlation of the summed field, for the statistics tests.
+    pub lag_one: f64,
+}
+
+/// The shaders' weights: `exp(-k²/2σ²)` over [-r, r], normalised to sum 1.
+pub fn shader_weights(sigma: f64, r: usize) -> Vec<f64> {
+    let r = r as i64;
+    let w: Vec<f64> = (-r..=r).map(|k| (-((k * k) as f64) / (2.0 * sigma * sigma)).exp()).collect();
+    let s: f64 = w.iter().sum();
+    w.into_iter().map(|x| x / s).collect()
+}
+fn norm_of(w: &[f64]) -> f64 { 1.0 / w.iter().map(|x| x * x).sum::<f64>() }
+fn lag_of(w: &[f64]) -> f64 { w.windows(2).map(|p| p[0] * p[1]).sum::<f64>() * norm_of(w) }
+
+/// The same emulsion at any gauge and output size: sizes come from µm on the film, strength
+/// from Selwyn's law. Variance through an aperture of area A is σ²·a/A for a field whose
+/// correlation area a is much smaller, so a pixel field of per-pixel std s and correlation
+/// area a measures `s·√(a / A48)` through the standard aperture; setting that to the stock's
+/// RMS granularity fixes s. A unit-variance separable blur has correlation area `norm²` px².
+pub fn plan(fg: &super::stocks::FilmGrain, pitch_um: f64) -> GrainPlan {
+    let clump_sigma = (fg.clump_um / FWHM_PER_SIGMA / pitch_um).max(0.05);
+    let clump_radius = ((3.0 * clump_sigma).ceil() as usize).clamp(1, MAX_KERNEL_RADIUS);
+    let fine_sigma = (fg.fine_um / FWHM_PER_SIGMA / pitch_um).max(0.05);
+    let fine_radius = ((3.0 * fine_sigma).floor() as usize).min(MAX_FINE_RADIUS);
+    let (wc, wf) = (shader_weights(clump_sigma, clump_radius), shader_weights(fine_sigma, fine_radius));
+    let (clump_norm, fine_norm) = (norm_of(&wc), norm_of(&wf));
+    let m = CLUMP_SHARE;
+    let area_um2 = ((1.0 - m) * fine_norm * fine_norm + m * clump_norm * clump_norm) * pitch_um * pitch_um;
+    let amplitude = fg.rms / 1000.0 * U_PER_DENSITY * (RMS_APERTURE_UM2 / area_um2).sqrt();
+    let lag_one = (1.0 - m) * lag_of(&wf) + m * lag_of(&wc);
+    GrainPlan { clump_sigma, clump_radius, clump_norm, fine_sigma, fine_radius, fine_norm, amplitude, lag_one }
+}
+
+/// How grain strength varies with tone, from the crystal model at its own scale: 1 at mid
+/// grey, falling to 0 in clipped black and white.
+pub fn tone_shape(spec: &GrainSpec) -> [f32; STD_TABLE + 1] {
+    let s = grain_setup(spec, 1.0, 1.0);
+    let mid = s.std[STD_TABLE / 2];
+    s.std.map(|v| v / mid)
+}
+
 #[derive(Clone, Debug)]
 pub struct GrainSetup {
     pub sigma: f64,

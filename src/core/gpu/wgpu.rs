@@ -92,9 +92,11 @@ struct WgpuFilm {
     halo_blur_x: wgpu::RenderPipeline,
     halo_blur_y: wgpu::RenderPipeline,
     noise_blur_x: wgpu::RenderPipeline,
+    soften_x: wgpu::RenderPipeline,
     apply: wgpu::RenderPipeline,
     params: wgpu::Buffer,
     g1: wgpu::Texture,
+    s1: wgpu::Texture,
     out: wgpu::Texture,
     dummy: wgpu::Texture,
     /// (halo_w, halo_h, a, b): recreated when the halo grid changes size.
@@ -679,7 +681,7 @@ impl WgpuWrapper {
         let float = wgpu::TextureSampleType::Float { filterable: false };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("film"), entries: &[
             wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            tex(1, src_sample), tex(2, float), tex(3, float),
+            tex(1, src_sample), tex(2, float), tex(3, float), tex(4, float),
         ] });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let pipe = |entry: &str, target: wgpu::TextureFormat| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -694,9 +696,11 @@ impl WgpuWrapper {
         let rw = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let film = WgpuFilm {
             halo_source: pipe("film_halo_source", r32), halo_blur_x: pipe("film_halo_blur_x", r32), halo_blur_y: pipe("film_halo_blur_y", r32),
-            noise_blur_x: pipe("film_noise_blur_x", wgpu::TextureFormat::Rgba32Float), apply: pipe("film_apply", format),
+            noise_blur_x: pipe("film_noise_blur_x", wgpu::TextureFormat::Rgba32Float), soften_x: pipe("film_soften_x", wgpu::TextureFormat::Rgba32Float),
+            apply: pipe("film_apply", format),
             params: device.create_buffer(&wgpu::BufferDescriptor { label: Some("film params"), size: std::mem::size_of::<crate::film::FilmParams>() as u64, usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST, mapped_at_creation: false }),
             g1: tex2d(w, h, wgpu::TextureFormat::Rgba32Float, rw),
+            s1: tex2d(w, h, wgpu::TextureFormat::Rgba32Float, rw),
             out: tex2d(w, h, format, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC),
             dummy: tex2d(1, 1, r32, wgpu::TextureUsages::TEXTURE_BINDING),
             halo: None, layout,
@@ -708,7 +712,7 @@ impl WgpuWrapper {
 
     /// Records the film chain into `encoder` if it applies; returns whether it did.
     fn encode_film(&self, buffers: &Buffers, src: &wgpu::Texture, p: &crate::film::FilmParams, encoder: &mut wgpu::CommandEncoder) -> bool {
-        use crate::film::params::{ FLAG_GRAIN, FLAG_HALATION };
+        use crate::film::params::{ FLAG_GRAIN, FLAG_HALATION, FLAG_SOFTEN };
         if !p.is_active() { return false; }
         let (w, h) = (buffers.output.size.0 as u32, buffers.output.size.1 as u32);
         let mut guard = self.film.lock();
@@ -739,12 +743,14 @@ impl WgpuWrapper {
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
         let src_v = view(src);
         let dummy_v = view(&film.dummy);
-        let bind = |a: &wgpu::TextureView, b: &wgpu::TextureView| self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &film.layout, entries: &[
+        let bind3 = |a: &wgpu::TextureView, b: &wgpu::TextureView, c: &wgpu::TextureView| self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &film.layout, entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: film.params.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&src_v) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(a) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(b) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(c) },
         ] });
+        let bind = |a: &wgpu::TextureView, b: &wgpu::TextureView| bind3(a, b, &dummy_v);
         let pass = |encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, group: &wgpu::BindGroup| {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None, depth_stencil_attachment: None,
@@ -764,8 +770,13 @@ impl WgpuWrapper {
         if kp.flags & FLAG_GRAIN != 0 {
             pass(encoder, &g1_v, &film.noise_blur_x, &bind(&dummy_v, &dummy_v));
         }
+        let s1_v = view(&film.s1);
+        if kp.flags & FLAG_SOFTEN != 0 {
+            pass(encoder, &s1_v, &film.soften_x, &bind(&dummy_v, &dummy_v));
+        }
         let halo_for_apply = if kp.flags & FLAG_HALATION != 0 { &halo_a_v } else { &dummy_v };
-        pass(encoder, &view(&film.out), &film.apply, &bind(&g1_v, halo_for_apply));
+        let soft_for_apply = if kp.flags & FLAG_SOFTEN != 0 { &s1_v } else { &dummy_v };
+        pass(encoder, &view(&film.out), &film.apply, &bind3(&g1_v, halo_for_apply, soft_for_apply));
         true
     }
 

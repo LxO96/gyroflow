@@ -36,6 +36,30 @@ pub(super) fn preview_params(max_value: f32) -> FilmParams {
     assert!((p.inv_p - 4.0).abs() < 1e-6);
     p
 }
+/// `params` with the kernels a fine scan gets (Super 8 at 2160 p: fine radius 2, clump σ ≈ 2.3,
+/// soften σ ≈ 2.2); a frame this small is ~90 µm/px, where all of them shrink away.
+pub(super) fn wide_kernel_params(max_value: f32) -> FilmParams {
+    let mut p = params(max_value);
+    p.fine_radius = 2; p.fine_sigma = 0.68;
+    p.grain_radius = 7; p.grain_sigma = 2.3;
+    p.flags |= super::params::FLAG_SOFTEN;
+    p.soft_radius = 7; p.soft_sigma = 2.2;
+    p
+}
+/// `params` with one of each dust mark on screen: a speck, a curved hair and an uneven drop.
+pub(super) fn dust_params(max_value: f32) -> FilmParams {
+    use super::dust::{ SPECK, HAIR, DROP };
+    let mut p = params(max_value);
+    p.flags |= super::params::FLAG_DUST;
+    p.dust_count = 3;
+    let marks: [[[f32; 4]; 3]; 3] = [
+        [[SPECK, 10.5, 10.5, 1.5], [0.0; 4], [0.9, 0.0, 0.0, 0.0]],
+        [[HAIR, 30.0, 5.0, 0.8], [40.0, 15.0, 55.0, 10.0], [0.7, 0.0, 0.0, 0.0]],
+        [[DROP, 20.0, 30.0, 6.0], [0.2, 1.0, -0.15, 2.0], [0.8, 0.0, 0.0, 0.0]],
+    ];
+    for (i, m) in marks.iter().enumerate() { p.marks[3 * i..3 * i + 3].copy_from_slice(m); }
+    p
+}
 /// Same, with the halo grid forced to f = 4 (67x45 → 17x12, last blocks clipped): see
 /// `force_halo_grid` for why a frame this small cannot reach it by itself.
 pub(super) fn halo_f_params(max_value: f32) -> FilmParams {
@@ -108,7 +132,7 @@ pub(super) fn ok<T>(name: &str, r: Result<T, String>) -> Option<T> {
 #[test]
 #[ignore = "needs a GPU; run with: cd src/core && cargo test --features use-opencl -- --ignored film_gpu"]
 fn film_gpu_opencl_matches_the_reference() {
-    for (name, p) in [("full", params(65535.0)), ("halo f=4", halo_f_params(65535.0)), ("preview p=0.25", preview_params(65535.0))] {
+    for (name, p) in [("full", params(65535.0)), ("halo f=4", halo_f_params(65535.0)), ("preview p=0.25", preview_params(65535.0)), ("wide kernels", wide_kernel_params(65535.0)), ("dust", dust_params(65535.0))] {
         let input = to16(&scene());
         let Some(out) = ok("OpenCL 16", run_opencl16(&input, p)) else { return; };
         let d = max_diff(&from16(&out), &expected(&from16(&input), &p));
@@ -182,9 +206,9 @@ fn run_wgpu(input: &[u8], bpp: usize, films: &[FilmParams]) -> Result<Vec<Vec<u8
 fn film_gpu_wgpu_matches_the_reference_and_opencl() {
     let input = to16(&scene());
     // One wrapper, three frames: full chain, a different halo grid (review focus 4), then off.
-    let frames = [params(65535.0), halo_f_params(65535.0), preview_params(65535.0), FilmParams::default()];
+    let frames = [params(65535.0), halo_f_params(65535.0), preview_params(65535.0), wide_kernel_params(65535.0), dust_params(65535.0), FilmParams::default()];
     let out = ok("wgpu 16", run_wgpu(&input, 8, &frames)).expect("wgpu is required for this test");
-    for (i, name) in ["full", "halo f=4", "preview p=0.25"].iter().enumerate() {
+    for (i, name) in ["full", "halo f=4", "preview p=0.25", "wide kernels", "dust"].iter().enumerate() {
         let d = max_diff(&from16(&out[i]), &expected(&from16(&input), &frames[i]));
         println!("wgpu RGBA16 {name}: max diff {:.2} codes", d * 65535.0);
         assert!(d <= 1.0 / 65535.0 + 1e-6, "wgpu RGBA16 {name} differs by {} codes", d * 65535.0);
@@ -194,7 +218,7 @@ fn film_gpu_wgpu_matches_the_reference_and_opencl() {
             assert!(d <= 1.0 / 65535.0 + 1e-6);
         }
     }
-    assert_eq!(out[3], input, "film off must be bit-exact after film frames on the same wrapper");
+    assert_eq!(out[5], input, "film off must be bit-exact after film frames on the same wrapper");
 
     let input8 = to8(&scene());
     // 255, as the preview passes it: an Rgba8Unorm texture reads 0..1 regardless, so the

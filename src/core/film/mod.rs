@@ -11,10 +11,15 @@ pub mod stocks;
 pub mod curve;
 pub mod noise;
 pub mod grain;
+pub mod weave;
+pub mod dust;
 
-/// Grain stocks are sized for a 3060 px short side taken as a Super 8 gate.
-pub const REF_SHORT_PX: f64 = 3060.0;
-pub const REF_SHORT_MM: f64 = 4.01;
+/// The film and camera lens's own blur, σ in µm on the film: a Gaussian MTF reaching 50 % at
+/// about 47 lp/mm, a typical system figure for a good lens on colour negative. Smaller gauges
+/// enlarge it more, so Super 8 comes out soft while its grain, added after, stays crisp.
+pub const SOFTEN_SIGMA_UM: f64 = 4.0;
+/// Below this σ in render px the blur would not show; the pass is skipped.
+pub const SOFTEN_MIN_PX: f64 = 0.3;
 /// Halation keeps its own reference: 0.8 % of the frame on 35 mm (24 mm gate).
 pub const HALATION_RADIUS: f64 = 0.008;
 pub const HALATION_REF_MM: f64 = 24.0;
@@ -47,9 +52,16 @@ pub struct FilmSettings {
     pub halation_amount: f64,
     /// 0..1: how much of the stock's tone curve and colour replaces the grade's own.
     pub tone_amount: f64,
+    /// Frame wiggle (gate weave); 0..2, 1 = the gauge's own.
+    pub weave: bool,
+    pub weave_amount: f64,
+    /// White dust: specks, hairs, drops; 0..2 scales how often.
+    pub dust: bool,
+    pub dust_amount: f64,
 }
 impl Default for FilmSettings {
-    fn default() -> Self { Self { stock: None, format: FilmFormat::Mm35, tone: true, grain: true, halation: true, grain_amount: 1.0, halation_amount: 0.5, tone_amount: 0.5 } }
+    fn default() -> Self { Self { stock: None, format: FilmFormat::Mm35, tone: true, grain: true, halation: true, grain_amount: 1.0, halation_amount: 0.5, tone_amount: 0.5,
+        weave: false, weave_amount: 1.0, dust: false, dust_amount: 1.0 } }
 }
 impl FilmSettings {
     pub fn set_param(&mut self, name: &str, v: f64) -> bool {
@@ -58,12 +70,18 @@ impl FilmSettings {
             "grain_amount" => self.grain_amount = v.clamp(0.0, 2.0),
             "halation_amount" => self.halation_amount = v.clamp(0.0, 1.0),
             "tone_amount" => self.tone_amount = v.clamp(0.0, 1.0),
+            "weave_amount" => self.weave_amount = v.clamp(0.0, 2.0),
+            "dust_amount" => self.dust_amount = v.clamp(0.0, 2.0),
             _ => return false,
         }
         true
     }
     pub fn set_flag(&mut self, name: &str, v: bool) -> bool {
-        match name { "tone" => self.tone = v, "grain" => self.grain = v, "halation" => self.halation = v, _ => return false }
+        match name {
+            "tone" => self.tone = v, "grain" => self.grain = v, "halation" => self.halation = v,
+            "weave" => self.weave = v, "dust" => self.dust = v,
+            _ => return false,
+        }
         true
     }
     /// An unknown stock id is Off: a newer project opened in an older build must not crash or guess.
@@ -74,14 +92,15 @@ impl FilmSettings {
             "format": self.format.id(),
             "tone": self.tone, "grain": self.grain, "halation": self.halation,
             "grain_amount": self.grain_amount, "halation_amount": self.halation_amount, "tone_amount": self.tone_amount,
+            "weave": self.weave, "weave_amount": self.weave_amount, "dust": self.dust, "dust_amount": self.dust_amount,
         })
     }
     /// Missing keys keep their current value; out-of-range values are clamped.
     pub fn apply_json(&mut self, v: &serde_json::Value) {
         if let Some(s) = v.get("stock").and_then(|x| x.as_str()) { self.set_stock(s); }
         if let Some(f) = v.get("format").and_then(|x| x.as_str()).and_then(FilmFormat::from_id) { self.format = f; }
-        for k in ["tone", "grain", "halation"] { if let Some(b) = v.get(k).and_then(|x| x.as_bool()) { self.set_flag(k, b); } }
-        for k in ["grain_amount", "halation_amount", "tone_amount"] { if let Some(x) = v.get(k).and_then(|x| x.as_f64()) { self.set_param(k, x); } }
+        for k in ["tone", "grain", "halation", "weave", "dust"] { if let Some(b) = v.get(k).and_then(|x| x.as_bool()) { self.set_flag(k, b); } }
+        for k in ["grain_amount", "halation_amount", "tone_amount", "weave_amount", "dust_amount"] { if let Some(x) = v.get(k).and_then(|x| x.as_f64()) { self.set_param(k, x); } }
     }
 }
 
@@ -96,8 +115,31 @@ impl FilmContext {
         let grain = settings.grain && settings.grain_amount > 0.0;
         let halo = settings.halation && settings.halation_amount > 0.0 && stock.halation.gain > 0.0;
         let tone = settings.tone && settings.tone_amount > 0.0;
-        if !(tone || grain || halo) || export_short == 0 { return None; }
+        let weave = settings.weave && settings.weave_amount > 0.0;
+        let dust = settings.dust && settings.dust_amount > 0.0;
+        if !(tone || grain || halo || weave || dust) || export_short == 0 { return None; }
         Some(Self { settings, export_short, fps, seed: noise::fnv1a_utf16(file_name) })
+    }
+
+    pub fn weave_on(&self) -> bool { self.settings.weave && self.settings.weave_amount > 0.0 }
+    pub fn dust_on(&self) -> bool { self.settings.dust && self.settings.dust_amount > 0.0 }
+
+    /// The frame number grain, wiggle and dust are seeded with.
+    fn frame_of(&self, source_timestamp_us: i64) -> u32 {
+        (source_timestamp_us as f64 * self.fps / 1_000_000.0).round().max(0.0) as u32
+    }
+    /// µm of film per pixel of a `buf_w` x `buf_h` buffer: a preview below export size has
+    /// coarser pixels.
+    fn pitch_um(&self, buf_w: usize, buf_h: usize) -> f64 {
+        let d = self.export_short as f64;
+        let p = (buf_w.min(buf_h) as f64 / d).min(1.0);
+        self.settings.format.gate_short_mm() * 1000.0 / (d * p)
+    }
+
+    /// This frame's wiggle for a `buf_w` x `buf_h` buffer, or `None` with wiggle off. Applied to
+    /// the main warp (`Weave::apply`) by whoever fills `transform.film`.
+    pub fn weave_for(&self, buf_w: usize, buf_h: usize, source_timestamp_us: i64) -> Option<weave::Weave> {
+        self.weave_on().then(|| weave::weave(self.seed, self.frame_of(source_timestamp_us), self.fps, self.settings.weave_amount, buf_w, buf_h, self.pitch_um(buf_w, buf_h)))
     }
 
     /// One frame's parameters for a `buf_w` x `buf_h` buffer. Sizes and stride are filled by the backend.
@@ -108,6 +150,17 @@ impl FilmContext {
         let d = self.export_short as f64;
         let p = (buf_w.min(buf_h) as f64 / d).min(1.0);
         let mut fp = FilmParams { max_value, inv_p: (1.0 / p) as f32, ..Default::default() };
+        // µm of film per render pixel: the preview's coarser pixels average more grain and blur.
+        let pitch_um = self.pitch_um(buf_w, buf_h);
+
+        // The gauge's softness belongs to the film look; wiggle or dust alone leave the image sharp.
+        let look = (s.tone && s.tone_amount > 0.0) || (s.grain && s.grain_amount > 0.0) || (s.halation && s.halation_amount > 0.0);
+        let soft = SOFTEN_SIGMA_UM / pitch_um;
+        if look && soft >= SOFTEN_MIN_PX {
+            fp.flags |= FLAG_SOFTEN;
+            fp.soft_sigma = soft as f32;
+            fp.soft_radius = ((3.0 * soft).ceil() as i32).clamp(1, grain::MAX_KERNEL_RADIUS as i32);
+        }
 
         if s.tone && s.tone_amount > 0.0 {
             fp.flags |= FLAG_TONE;
@@ -135,16 +188,27 @@ impl FilmContext {
         }
         if s.grain && s.grain_amount > 0.0 {
             fp.flags |= FLAG_GRAIN;
-            let scale = grain::quantize_scale(d / REF_SHORT_PX * REF_SHORT_MM / gate);
-            let z = if p >= 1.0 { 1.0 } else { grain::quantize_scale(p) };
-            let g = grain::grain_setup(&stock.grain, scale, z);
-            fp.grain_sigma = g.sigma as f32;
-            fp.grain_radius = g.radius as i32;
-            fp.grain_k = (s.grain_amount * g.norm) as f32;
-            fp.std_table[..=grain::STD_TABLE].copy_from_slice(&g.std);
-            let frame = (source_timestamp_us as f64 * self.fps / 1_000_000.0).round().max(0.0) as u32;
+            let g = grain::plan(&stock.film_grain, pitch_um);
+            let a = s.grain_amount * g.amplitude;
+            fp.grain_sigma = g.clump_sigma as f32;
+            fp.grain_radius = g.clump_radius as i32;
+            fp.grain_k = (a * grain::CLUMP_SHARE.sqrt() * g.clump_norm) as f32;
+            fp.fine_sigma = g.fine_sigma as f32;
+            fp.fine_radius = g.fine_radius as i32;
+            fp.fine_k = (a * (1.0 - grain::CLUMP_SHARE).sqrt() * g.fine_norm) as f32;
+            fp.std_table[..=grain::STD_TABLE].copy_from_slice(&grain::tone_shape(&stock.grain));
+            let frame = self.frame_of(source_timestamp_us);
             let ls = noise::layer_seeds(self.seed, frame);
-            fp.seeds = [ls[0], ls[1], ls[2], 0];
+            // The fourth field is the one the colour layers share.
+            fp.seeds = [ls[0], ls[1], ls[2], noise::hash4(self.seed, frame, 3, 0x51)];
+            fp.grain_common = grain::LAYER_CORRELATION.sqrt() as f32;
+            fp.grain_indep = (1.0 - grain::LAYER_CORRELATION).sqrt() as f32;
+        }
+        if self.dust_on() {
+            fp.flags |= FLAG_DUST;
+            let m = dust::marks(self.seed, self.frame_of(source_timestamp_us), self.fps, s.dust_amount, buf_w, buf_h, pitch_um);
+            fp.dust_count = m.len() as i32;
+            for (i, mark) in m.iter().enumerate() { fp.marks[3 * i..3 * i + 3].copy_from_slice(mark); }
         }
         if s.halation && s.halation_amount > 0.0 && stock.halation.gain > 0.0 {
             fp.flags |= FLAG_HALATION;
@@ -296,9 +360,6 @@ mod tests {
     #[test]
     fn formats_round_trip_and_scale() {
         for f in stocks::FilmFormat::ALL { assert_eq!(stocks::FilmFormat::from_id(f.id()), Some(f)); }
-        // Handover table: D = 5100, Super 16 -> 0.902, 35 mm -> 0.278.
-        let s16 = 5100.0 / REF_SHORT_PX * REF_SHORT_MM / stocks::FilmFormat::Super16.gate_short_mm();
-        assert!((s16 - 0.902).abs() < 0.001);
         assert!((halation_radius(5100.0, 24.0) - 40.8).abs() < 0.1);
     }
     fn ctx(stock: &str) -> FilmContext {
@@ -314,9 +375,11 @@ mod tests {
 
     #[test]
     fn film_params_has_the_layout_every_kernel_mirrors() {
-        assert_eq!(std::mem::size_of::<params::FilmParams>(), 1296);
-        assert_eq!(std::mem::offset_of!(params::FilmParams, seeds), 80);
-        assert_eq!(std::mem::offset_of!(params::FilmParams, std_table), 272);
+        assert_eq!(std::mem::size_of::<params::FilmParams>(), 2096);
+        assert_eq!(std::mem::offset_of!(params::FilmParams, seeds), 112);
+        assert_eq!(std::mem::offset_of!(params::FilmParams, std_table), 304);
+        assert_eq!(std::mem::offset_of!(params::FilmParams, dust_count), 104);
+        assert_eq!(std::mem::offset_of!(params::FilmParams, marks), 1328);
     }
 
     #[test]
@@ -339,27 +402,109 @@ mod tests {
         assert!(a.iter().zip(&b).filter(|(x, y)| x != y).count() > 64 * 64 / 2, "grain did not move between frames");
     }
 
-    /// Handover verification: on a flat patch the measured std is amount·std(u) and the lag-1
-    /// correlation the model's, at full size and at a 1/4 preview.
+    /// Grain std (display units, mid grey) a frame's params give, from the plan.
+    fn amplitude(c: &FilmContext, buf_short: usize) -> grain::GrainPlan {
+        let st = stocks::stock(c.settings.stock.as_deref().unwrap()).unwrap();
+        let p = (buf_short as f64 / c.export_short as f64).min(1.0);
+        grain::plan(&st.film_grain, c.settings.format.gate_short_mm() * 1000.0 / (c.export_short as f64 * p))
+    }
+
+    /// On a flat patch the measured std is amount·amplitude·shape(u) and the lag-1 correlation
+    /// the plan's, at full size and at a 1/4 preview.
     #[test]
-    fn grain_statistics_match_the_model() {
+    fn grain_statistics_match_the_plan() {
         for (w, export_short) in [(256usize, 256usize), (256, 1024)] {
-            let s = FilmSettings { stock: Some("golden200".into()), tone: false, halation: false, ..Default::default() };
+            let s = FilmSettings { stock: Some("golden200".into()), format: stocks::FilmFormat::Super8, tone: false, halation: false, ..Default::default() };
             let c = FilmContext::new(s, export_short, 25.0, "x").unwrap();
             let p = c.frame_params(w, w, 0, 1.0);
             let out = reference::render(&grey(w, w, 0.46), w, w, &p);
             let d: Vec<f32> = out.iter().map(|px| px[1] - 0.46).collect();
             let (_, sd) = mean_std(&d);
-            let want = reference::std_of(&p, 0.46) as f64;
-            assert!((sd / want - 1.0).abs() < 0.05, "std {sd} vs model {want} (export_short {export_short})");
+            let g = amplitude(&c, w);
+            let want = g.amplitude * reference::std_of(&p, 0.46) as f64;
+            assert!((sd / want - 1.0).abs() < 0.05, "std {sd} vs plan {want} (export_short {export_short})");
             let num: f64 = (0..w).flat_map(|y| (0..w - 1).map(move |x| (y, x))).map(|(y, x)| d[y * w + x] as f64 * d[y * w + x + 1] as f64).sum::<f64>() / (w * (w - 1)) as f64;
             let lag1 = num / (sd * sd);
-            let setup = grain::grain_setup(&stocks::stock("golden200").unwrap().grain, p_scale(&c), p_z(&c, w));
-            assert!((lag1 - setup.lag_one).abs() < 0.05, "lag1 {lag1} vs model {} (export_short {export_short})", setup.lag_one);
+            assert!((lag1 - g.lag_one).abs() < 0.05, "lag1 {lag1} vs plan {} (export_short {export_short})", g.lag_one);
         }
     }
-    fn p_scale(c: &FilmContext) -> f64 { grain::quantize_scale(c.export_short as f64 / REF_SHORT_PX * REF_SHORT_MM / c.settings.format.gate_short_mm()) }
-    fn p_z(c: &FilmContext, buf_short: usize) -> f64 { let p = (buf_short as f64 / c.export_short as f64).min(1.0); if p >= 1.0 { 1.0 } else { grain::quantize_scale(p) } }
+
+    /// The same emulsion on a smaller gauge: bigger clumps, a wider fine kernel, and stronger
+    /// per-pixel grain (Selwyn), all from µm on the film.
+    #[test]
+    fn smaller_gauges_have_coarser_stronger_grain() {
+        let fg = stocks::stock("golden200").unwrap().film_grain;
+        let at = |f: stocks::FilmFormat, d: f64| grain::plan(&fg, f.gate_short_mm() * 1000.0 / d);
+        let (s8, s16, mm35, m120) = (at(stocks::FilmFormat::Super8, 1080.0), at(stocks::FilmFormat::Super16, 1080.0), at(stocks::FilmFormat::Mm35, 1080.0), at(stocks::FilmFormat::Medium120, 1080.0));
+        assert!(s8.clump_sigma > s16.clump_sigma && s16.clump_sigma > mm35.clump_sigma);
+        assert!(s8.amplitude > s16.amplitude && s16.amplitude > mm35.amplitude && mm35.amplitude > m120.amplitude, "{s8:?} {s16:?} {mm35:?} {m120:?}");
+        // Super 8 at 1080: 3.7 µm/px, 10 µm clumps -> σ ≈ 1.15 px; dye clouds keep a 3x3 kernel.
+        assert!((s8.clump_sigma - 1.15).abs() < 0.02, "{}", s8.clump_sigma);
+        assert_eq!(s8.fine_radius, 1);
+        // On 35 mm a pixel is 22 µm: the fine field is plain per-pixel noise.
+        assert_eq!(mm35.fine_radius, 0);
+        // The 2160 p Super 8 frame resolves dye clouds: the fine kernel grows to its cap.
+        assert_eq!(at(stocks::FilmFormat::Super8, 2160.0).fine_radius, 2);
+    }
+
+    /// Colour layers share most of their grain, so it reads as brightness rather than blotches.
+    #[test]
+    fn colour_grain_is_mostly_shared_between_layers() {
+        let w = 256;
+        let s = FilmSettings { stock: Some("golden200".into()), tone: false, halation: false, ..Default::default() };
+        let p = FilmContext::new(s, w, 25.0, "x").unwrap().frame_params(w, w, 0, 1.0);
+        let out = reference::render(&grey(w, w, 0.46), w, w, &p);
+        let ch = |i: usize| out.iter().map(|px| px[i] - 0.46).collect::<Vec<f32>>();
+        let (r, g) = (ch(0), ch(1));
+        let ((_, sr), (_, sg)) = (mean_std(&r), mean_std(&g));
+        let cov = r.iter().zip(&g).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() / r.len() as f64;
+        let rho = cov / (sr * sg);
+        assert!((rho - grain::LAYER_CORRELATION).abs() < 0.05, "R/G grain correlation {rho}");
+    }
+
+    /// The film's own blur scales with the gauge: Super 8 at 1080 p is visibly soft, 35 mm is
+    /// left alone.
+    #[test]
+    fn smaller_gauges_soften_the_image() {
+        let at = |f: stocks::FilmFormat| {
+            let s = FilmSettings { stock: Some("golden200".into()), format: f, tone: false, halation: false, ..Default::default() };
+            FilmContext::new(s, 1080, 25.0, "x").unwrap().frame_params(1920, 1080, 0, 1.0)
+        };
+        let s8 = at(stocks::FilmFormat::Super8);
+        assert!(s8.flags & FLAG_SOFTEN != 0 && (s8.soft_sigma - 1.08).abs() < 0.01, "{}", s8.soft_sigma);
+        assert!(at(stocks::FilmFormat::Mm35).flags & FLAG_SOFTEN == 0);
+
+        // A hard vertical edge, softened, with the grain switched off to see it.
+        let w = 64;
+        let src: Vec<[f32; 4]> = (0..w * w).map(|i| if i % w < w / 2 { [0.2, 0.2, 0.2, 1.0] } else { [0.7, 0.7, 0.7, 1.0] }).collect();
+        let mut p = s8;
+        p.flags &= !FLAG_GRAIN;
+        let soft = reference::render(&src, w, w, &p);
+        let step = soft[10 * w + w / 2][1] - soft[10 * w + w / 2 - 1][1];
+        assert!(step < 0.5 * (0.7 - 0.2), "the edge was not softened: step {step}");
+        assert!((soft[10 * w + 2][1] - 0.2).abs() < 1e-4, "softening reached far from the edge");
+    }
+
+    /// Grain goes on after crosstalk: the stock's saturation matrix must not amplify it into
+    /// colour noise, so each output channel carries exactly amount·amplitude·shape(o) of it.
+    #[test]
+    fn grain_is_added_after_crosstalk() {
+        let w = 256;
+        let run = |grain: bool| {
+            let s = FilmSettings { stock: Some("golden200".into()), tone_amount: 1.0, halation: false, grain, ..Default::default() };
+            let c = FilmContext::new(s, w, 25.0, "x").unwrap();
+            let p = c.frame_params(w, w, 0, 1.0);
+            (reference::render(&grey(w, w, 0.46), w, w, &p), p, amplitude(&c, w).amplitude)
+        };
+        let (clean, _, _) = run(false);
+        let (noisy, p, a) = run(true);
+        for i in 0..3 {
+            let d: Vec<f32> = noisy.iter().zip(&clean).map(|(n, c)| n[i] - c[i]).collect();
+            let (_, sd) = mean_std(&d);
+            let want = a * reference::std_of(&p, clean[0][i]) as f64;
+            assert!((sd / want - 1.0).abs() < 0.05, "channel {i}: std {sd} vs model {want}");
+        }
+    }
 
     #[test]
     fn bw_stays_monochrome_at_any_tone_strength() {
@@ -438,6 +583,91 @@ mod tests {
         for y in 40..45 { for x in 64..67 { src[y * 67 + x] = [1.0; 4]; } } // highlight in the clipped corner block
         let out = reference::render(&src, 67, 45, &p);
         assert!(out[44 * 67 + 60][0] > 0.3, "the corner block's highlight did not glow");
+    }
+
+    #[test]
+    fn weave_and_dust_settings_round_trip_and_default_off() {
+        let d = FilmSettings::default();
+        assert!(!d.weave && !d.dust && d.weave_amount == 1.0 && d.dust_amount == 1.0);
+        let s = FilmSettings { stock: Some("golden200".into()), weave: true, weave_amount: 1.5, dust: true, dust_amount: 0.4, ..Default::default() };
+        let mut t = FilmSettings::default();
+        t.apply_json(&s.to_json());
+        assert_eq!(t, s);
+        let mut u = FilmSettings::default();
+        u.apply_json(&serde_json::json!({ "weave_amount": 9.0, "dust_amount": -1.0 }));
+        assert_eq!((u.weave_amount, u.dust_amount), (2.0, 0.0));
+    }
+
+    #[test]
+    fn wiggle_or_dust_alone_does_not_soften_the_image() {
+        let s = FilmSettings { stock: Some("golden200".into()), format: stocks::FilmFormat::Super8, tone: false, grain: false, halation: false, ..Default::default() };
+        let w = FilmContext::new(FilmSettings { weave: true, ..s.clone() }, 1080, 25.0, "x").unwrap().frame_params(1920, 1080, 0, 1.0);
+        assert!(!w.is_active(), "wiggle alone needs no film pass");
+        let d = FilmContext::new(FilmSettings { dust: true, ..s }, 1080, 25.0, "x").unwrap().frame_params(1920, 1080, 0, 1.0);
+        assert_eq!(d.flags & FLAG_SOFTEN, 0, "dust alone must not blur");
+    }
+
+    #[test]
+    fn wiggle_or_dust_alone_keeps_the_chain() {
+        let base = FilmSettings { stock: Some("golden200".into()), tone: false, grain: false, halation: false, ..Default::default() };
+        assert!(FilmContext::new(base.clone(), 256, 25.0, "x").is_none());
+        assert!(FilmContext::new(FilmSettings { weave: true, ..base.clone() }, 256, 25.0, "x").is_some());
+        let c = FilmContext::new(FilmSettings { dust: true, ..base }, 256, 25.0, "x").unwrap();
+        assert!(c.frame_params(256, 256, 0, 1.0).is_active());
+    }
+
+    #[test]
+    fn weave_for_follows_the_toggle_and_the_preview_size() {
+        let s = FilmSettings { stock: Some("golden200".into()), format: stocks::FilmFormat::Super8, ..Default::default() };
+        let c = FilmContext::new(s.clone(), 1080, 25.0, "x").unwrap();
+        assert!(c.weave_for(1920, 1080, 0).is_none(), "wiggle is off by default");
+        let c = FilmContext::new(FilmSettings { weave: true, ..s }, 1080, 25.0, "x").unwrap();
+        for ts in [0i64, 40_000, 80_000, 400_000] {
+            let (full, quarter) = (c.weave_for(1920, 1080, ts).unwrap(), c.weave_for(480, 270, ts).unwrap());
+            for i in 0..2 { assert!((quarter.offset[i] - full.offset[i] / 4.0).abs() < 1e-4); }
+            assert!((quarter.zoom - full.zoom).abs() < 1e-6);
+        }
+        assert_ne!(c.weave_for(1920, 1080, 0), c.weave_for(1920, 1080, 40_000), "the wiggle must change per frame");
+    }
+
+    #[test]
+    fn frame_params_carries_the_frames_dust() {
+        let s = FilmSettings { stock: Some("golden200".into()), format: stocks::FilmFormat::Super8, dust: true, ..Default::default() };
+        let c = FilmContext::new(s, 1080, 25.0, "x").unwrap();
+        let p = c.frame_params(1920, 1080, 40_000, 1.0);
+        let want = dust::marks(c.seed, 1, 25.0, 1.0, 1920, 1080, 4010.0 / 1080.0);
+        assert!(p.flags & FLAG_DUST != 0 && p.dust_count as usize == want.len() && !want.is_empty());
+        for (i, m) in want.iter().enumerate() { for r in 0..3 { assert_eq!(p.marks[3 * i + r], m[r]); } }
+    }
+
+    /// One hand-placed speck on a flat frame, everything else off.
+    fn one_speck(stock: &str, halation: bool, v: f32, at: f32, r: f32, s: f32) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+        let set = FilmSettings { stock: Some(stock.into()), tone: false, grain: false, halation, halation_amount: 1.0, dust: true, ..Default::default() };
+        let mut p = FilmContext::new(set, 64, 25.0, "x").unwrap().frame_params(64, 64, 0, 1.0);
+        let src = grey(64, 64, v);
+        p.dust_count = 0;
+        let clean = reference::render(&src, 64, 64, &p);
+        p.dust_count = 1;
+        p.marks[0] = [dust::SPECK, at, at, r];
+        p.marks[2] = [s, 0.0, 0.0, 0.0];
+        (clean, reference::render(&src, 64, 64, &p))
+    }
+
+    #[test]
+    fn dust_lifts_toward_white_and_only_near_marks() {
+        let (clean, dusty) = one_speck("golden200", false, 0.3, 20.5, 2.0, 0.8);
+        let c = dusty[20 * 64 + 20];
+        assert!((c[1] - (0.3 + 0.8 * 0.7)).abs() < 1e-3, "speck centre {c:?}");
+        assert_eq!(dusty[40 * 64 + 40], clean[40 * 64 + 40], "far from the speck nothing changes");
+        assert!(dusty.iter().all(|px| px[..3].iter().all(|&v| v <= 1.0)));
+    }
+
+    #[test]
+    fn dust_is_added_after_halation() {
+        // A near-white speck is not a light source: 6 px away the frame is as without it.
+        let (clean, dusty) = one_speck("tungsten800", true, 0.1, 32.5, 1.5, 1.0);
+        assert!(dusty[32 * 64 + 32][0] > 0.9);
+        assert_eq!(dusty[32 * 64 + 38], clean[32 * 64 + 38]);
     }
 
     #[test]

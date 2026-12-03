@@ -1291,6 +1291,7 @@ impl StabilizationManager {
                 drop(denoise);
                 if let Some(ctx) = &film_ctx {
                     transform.film = ctx.frame_params(buffers.output.size.0, buffers.output.size.1, source_timestamp_us, transform.kernel_params.max_pixel_value);
+                    if let Some(w) = ctx.weave_for(buffers.output.size.0, buffers.output.size.1, source_timestamp_us) { w.apply(&mut transform.kernel_params); }
                 }
                 undist.process_pixels::<T>(timestamp_us, frame, buffers, Some(&transform))
             }

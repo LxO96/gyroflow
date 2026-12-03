@@ -1146,6 +1146,7 @@ pub fn render<F, F2, F3>(stab: Arc<StabilizationManager>, progress: F, input_fil
                         if let Some(ctx) = &film_ctx {
                             // `max_pixel_value` is final for this backend by now (1.0 on wgpu unorm).
                             transform.film = ctx.frame_params(out_size.0, out_size.1, source_timestamp_us, transform.kernel_params.max_pixel_value);
+                            if let Some(w) = ctx.weave_for(out_size.0, out_size.1, source_timestamp_us) { w.apply(&mut transform.kernel_params); }
                         }
                         if fill_with_background {
                             transform.kernel_params.flags |= KernelParamsFlags::FILL_WITH_BACKGROUND.bits();

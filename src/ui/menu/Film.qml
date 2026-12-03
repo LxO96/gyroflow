@@ -30,6 +30,10 @@ MenuItem {
         if (typeof f.grain_amount !== "undefined") grainSlider.value = +f.grain_amount;
         if (typeof f.halation_amount !== "undefined") haloSlider.value = +f.halation_amount;
         if (typeof f.tone_amount !== "undefined") toneSlider.value = +f.tone_amount;
+        if (typeof f.weave !== "undefined") weaveCb.checked = !!f.weave;
+        if (typeof f.dust !== "undefined") dustCb.checked = !!f.dust;
+        if (typeof f.weave_amount !== "undefined") weaveSlider.value = +f.weave_amount;
+        if (typeof f.dust_amount !== "undefined") dustSlider.value = +f.dust_amount;
     }
 
     Label {
@@ -91,6 +95,10 @@ MenuItem {
     CheckBox { id: grainCb; visible: root.filmOn; text: qsTr("Grain"); checked: true; onCheckedChanged: controller.set_film_flag("grain", checked); }
     CheckBox { id: haloCb; visible: root.filmOn; text: qsTr("Halation"); checked: true; onCheckedChanged: controller.set_film_flag("halation", checked);
                tooltip: qsTr("A red glow around clipped highlights, from light reflecting off the film base."); }
+    CheckBox { id: weaveCb; visible: root.filmOn; text: qsTr("Wiggle"); checked: false; onCheckedChanged: controller.set_film_flag("weave", checked);
+               tooltip: qsTr("Frame-to-frame unsteadiness of film in the camera gate."); }
+    CheckBox { id: dustCb; visible: root.filmOn; text: qsTr("Dust"); checked: false; onCheckedChanged: controller.set_film_flag("dust", checked);
+               tooltip: qsTr("White specks, hairs and the occasional drop, as on a scanned negative."); }
 
     Label {
         text: qsTr("Grain amount");
@@ -110,6 +118,26 @@ MenuItem {
             width: parent.width;
             from: 0; to: 100; value: 0.5; defaultValue: 0.5; scaler: 100.0; unit: "%"; precision: 0;
             onValueChanged: controller.set_film_param("halation_amount", value);
+        }
+    }
+    Label {
+        text: qsTr("Wiggle amount");
+        visible: root.filmOn && weaveCb.checked;
+        SliderWithField {
+            id: weaveSlider;
+            width: parent.width;
+            from: 0; to: 200; value: 1.0; defaultValue: 1.0; scaler: 100.0; unit: "%"; precision: 0;
+            onValueChanged: controller.set_film_param("weave_amount", value);
+        }
+    }
+    Label {
+        text: qsTr("Dust amount");
+        visible: root.filmOn && dustCb.checked;
+        SliderWithField {
+            id: dustSlider;
+            width: parent.width;
+            from: 0; to: 200; value: 1.0; defaultValue: 1.0; scaler: 100.0; unit: "%"; precision: 0;
+            onValueChanged: controller.set_film_param("dust_amount", value);
         }
     }
 }

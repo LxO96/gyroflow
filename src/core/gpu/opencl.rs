@@ -51,11 +51,12 @@ struct OclFilm {
     halo_blur_x: Kernel,
     halo_blur_y: Kernel,
     noise_blur_x: Kernel,
+    soften_x: Kernel,
     apply: Kernel,
     params: Buffer<u8>,
     dst: Buffer<u8>,
-    /// g1, halo_a, halo_b: bound as kernel args, owned here.
-    _scratch: [Buffer<f32>; 3],
+    /// g1, halo_a, halo_b, s1: bound as kernel args, owned here.
+    _scratch: [Buffer<f32>; 4],
 }
 
 struct OclChroma {
@@ -635,8 +636,8 @@ impl OclWrapper {
                 if FAIL_FILM_BUILD.with(|f| f.get()) { return Err(ocl::Error::from(String::from("forced film build failure"))); }
                 let program = Program::builder().src(code.as_str()).devices(self.queue.device()).build(&self.queue.context())?;
                 let scratch = |len: usize| Buffer::<f32>::builder().queue(self.queue.clone()).len(len.max(1)).flags(MemFlags::new().read_write().host_no_access()).build();
-                // Halo grids are at most the frame (f = 1); g1 holds one float4 per pixel.
-                let (g1, halo_a, halo_b) = (scratch(pixels * 4)?, scratch(pixels)?, scratch(pixels)?);
+                // Halo grids are at most the frame (f = 1); g1 and s1 hold one float4 per pixel.
+                let (g1, halo_a, halo_b, s1) = (scratch(pixels * 4)?, scratch(pixels)?, scratch(pixels)?, scratch(pixels * 4)?);
                 let params = Buffer::<u8>::builder().queue(self.queue.clone()).len(std::mem::size_of::<crate::film::FilmParams>()).flags(MemFlags::new().read_only().host_write_only()).build()?;
                 let dst = Buffer::<u8>::builder().queue(self.queue.clone()).len(self.dst.len()).flags(MemFlags::new().write_only().host_read_only().alloc_host_ptr()).build()?;
                 let kernel = |name: &str| { let mut b = Kernel::builder(); unsafe { b.program(&program).name(name).queue(self.queue.clone()).global_work_size(1).disable_arg_type_check(); } b };
@@ -644,8 +645,9 @@ impl OclWrapper {
                 let halo_blur_x  = kernel("film_halo_blur").arg(&halo_a).arg(&halo_b).arg(&params).arg(1i32).build()?;
                 let halo_blur_y  = kernel("film_halo_blur").arg(&halo_b).arg(&halo_a).arg(&params).arg(0i32).build()?;
                 let noise_blur_x = kernel("film_noise_blur_x").arg(&g1).arg(&params).build()?;
-                let apply        = kernel("film_apply").arg(&self.dst).arg(&g1).arg(&halo_a).arg(&dst).arg(&params).build()?;
-                Ok(OclFilm { halo_source, halo_blur_x, halo_blur_y, noise_blur_x, apply, params, dst, _scratch: [g1, halo_a, halo_b] })
+                let soften_x     = kernel("film_soften_x").arg(&self.dst).arg(&s1).arg(&params).build()?;
+                let apply        = kernel("film_apply").arg(&self.dst).arg(&g1).arg(&halo_a).arg(&s1).arg(&dst).arg(&params).build()?;
+                Ok(OclFilm { halo_source, halo_blur_x, halo_blur_y, noise_blur_x, soften_x, apply, params, dst, _scratch: [g1, halo_a, halo_b, s1] })
             };
             match build() {
                 Ok(f) => Some(f),
@@ -662,6 +664,7 @@ impl OclWrapper {
         let Some(f) = self.film_chain(w * h) else { return Ok(false); };
         // Per frame: the chroma pass may run on one frame and not the next.
         f.halo_source.set_arg(0, src)?;
+        f.soften_x.set_arg(0, src)?;
         f.apply.set_arg(0, src)?;
         let mut kp = *p;
         kp.width = w as i32;
@@ -677,6 +680,9 @@ impl OclWrapper {
             }
             if kp.flags & crate::film::params::FLAG_GRAIN != 0 {
                 f.noise_blur_x.cmd().global_work_size((w, h)).enq()?;
+            }
+            if kp.flags & crate::film::params::FLAG_SOFTEN != 0 {
+                f.soften_x.cmd().global_work_size((w, h)).enq()?;
             }
             f.apply.cmd().global_work_size((w, h)).enq()?;
         }

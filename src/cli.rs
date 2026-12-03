@@ -147,6 +147,14 @@ struct Opts {
     #[argh(switch)]
     film_no_tone: bool,
 
+    /// film frame wiggle amount, 0.0 to 2.0 (turns wiggle on)
+    #[argh(option)]
+    film_weave: Option<f64>,
+
+    /// film dust amount, 0.0 to 2.0 (turns dust on)
+    #[argh(option)]
+    film_dust: Option<f64>,
+
     /// open file in the GUI (video or project)
     #[argh(option)]
     open: Option<String>,
@@ -300,6 +308,8 @@ pub fn run(open_file: &mut String, open_preset: &mut String, open_files: &mut Ve
             if let Some(v) = opts.film_halation { film.insert("halation_amount".into(), v.into()); }
             if let Some(v) = opts.film_tone     { film.insert("tone_amount".into(),     v.into()); }
             if opts.film_no_tone { film.insert("tone".into(), false.into()); }
+            if let Some(v) = opts.film_weave { film.insert("weave".into(), true.into()); film.insert("weave_amount".into(), v.into()); }
+            if let Some(v) = opts.film_dust  { film.insert("dust".into(),  true.into()); film.insert("dust_amount".into(),  v.into()); }
             push_preset_section(open_preset, &mut presets, "film", film);
         }
 
