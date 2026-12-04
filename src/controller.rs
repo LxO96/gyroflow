@@ -1182,6 +1182,15 @@ impl Controller {
                     // file, and the user's offset from it travels along - see
                     // `reanchor_source_kelvin`. Loading a warmer or cooler clip therefore keeps
                     // "400 K warmer than the camera saw it" rather than keeping the number.
+                    //
+                    // The transfer curve follows the file the same way: on S-Log3 exposure is
+                    // applied in linear light before the LUT (`ColorAdjustments::source_slog3`).
+                    // Only for the main video - a separately loaded gyro file says nothing
+                    // about how the pixels were encoded.
+                    if is_main_video {
+                        stab.color.write().source_slog3 = md_data.get("recording_settings")
+                            .map(core::color::builtin_luts::is_slog3).unwrap_or(false);
+                    }
                     if let Some(settings) = md_data.get("recording_settings") {
                         let src = core::color::SourceExposure::from_recording_settings(settings);
                         let (kelvin, detected) = match src.white_balance_k {

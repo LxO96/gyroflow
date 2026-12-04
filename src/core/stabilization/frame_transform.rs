@@ -560,11 +560,12 @@ impl FrameTransform {
         };
 
         if let Some(c) = color_kernel {
-            kernel_params.color_params_1 = [c.exposure_gain, c.contrast_factor, c.saturation_factor, c.lut_strength];
+            kernel_params.color_params_1 = [c.exposure_gain, c.contrast, c.saturation_factor, c.lut_strength];
             kernel_params.color_params_2 = [c.wb_gains[0], c.wb_gains[1], c.wb_gains[2], c.lut_size as f32];
             kernel_params.color_params_3 = [c.domain_min, c.domain_max, c.shadows, c.highlights];
             kernel_params.flags |= KernelParamsFlags::COLOR_ENABLED.bits();
             if c.lut_size > 0 { kernel_params.flags |= KernelParamsFlags::HAS_LUT.bits(); }
+            if c.source_slog3 { kernel_params.flags |= KernelParamsFlags::SOURCE_SLOG3.bits(); }
         }
 
         Self { chroma_filter: Default::default(), film: Default::default(),

@@ -147,6 +147,7 @@ bitflags::bitflags! {
         const ANY_UNDERWATER       = 1 << 11; // 2048
         const COLOR_ENABLED        = 1 << 12; // 4096
         const HAS_LUT              = 1 << 13; // 8192
+        const SOURCE_SLOG3         = 1 << 14; // 16384, colour: exposure is applied in S-Log3 before the LUT
     }
 }
 
@@ -202,7 +203,7 @@ pub struct KernelParams {
     pub reserved2:                f32, // 16
     pub ewa_coeffs_p:             [f32; 4], // 16
     pub ewa_coeffs_q:             [f32; 4], // 16
-    pub color_params_1:           [f32; 4], // 16 - exposure_gain, contrast_factor, saturation_factor, lut_strength
+    pub color_params_1:           [f32; 4], // 16 - exposure_gain, contrast, saturation_factor, lut_strength
     pub color_params_2:           [f32; 4], // 16 - wb_gain_r, wb_gain_g, wb_gain_b, lut_size
     pub color_params_3:           [f32; 4], // 16 - lut_domain_min, lut_domain_max, shadows, highlights
     /// When the plane is packed RGB, the sigma for the *chroma* part of each difference,
@@ -364,6 +365,7 @@ impl Stabilization {
         let color_active = !self.compute_params.bypass_color && color.enabled && (color.is_active() || self.compute_params.keyframes.is_any_color_keyframed());
         kernel_flags.set(KernelParamsFlags::COLOR_ENABLED, color_active);
         kernel_flags.set(KernelParamsFlags::HAS_LUT, color_active && self.compute_params.color.lut.is_some());
+        kernel_flags.set(KernelParamsFlags::SOURCE_SLOG3, color_active && self.compute_params.color.source_slog3);
 
         // Bypassed geometry sends no mesh, no per-frame distortion and no IBIS data, so the
         // matching flags must go too: they are specialization constants, and a pipeline compiled
@@ -992,6 +994,23 @@ mod color_cache_key_tests {
         let flags = stab_with(c).get_kernel_flags(0, &buffers());
         assert!(flags.contains(KernelParamsFlags::COLOR_ENABLED));
         assert!(flags.contains(KernelParamsFlags::HAS_LUT));
+        assert!(!flags.contains(KernelParamsFlags::SOURCE_SLOG3));
+    }
+
+    /// The regression: SOURCE_SLOG3 was set only in `at_timestamp`, and these flags are
+    /// *assigned* over it, so S-Log3 clips silently got their linear-light exposure gain
+    /// applied to the display signal after the LUT.
+    #[test]
+    fn kernel_flags_carry_the_slog3_source() {
+        let mut c = crate::color::ColorAdjustments::default();
+        c.enabled = true;
+        c.lut = Some(lut());
+        c.source_slog3 = true;
+        let flags = stab_with(c.clone()).get_kernel_flags(0, &buffers());
+        assert!(flags.contains(KernelParamsFlags::SOURCE_SLOG3));
+
+        c.enabled = false;
+        assert!(!stab_with(c).get_kernel_flags(0, &buffers()).contains(KernelParamsFlags::SOURCE_SLOG3));
     }
 }
 
@@ -1033,7 +1052,7 @@ mod cross_backend_color_tests {
     /// reference, as a fraction of full scale. From the spec's testing section.
     const TOLERANCE: f32 = 1.0 / 1024.0;
 
-    const COLOR_PARAMS_1: [f32; 4] = [1.2, 1.1, 0.8, 0.5]; // exposure, contrast, saturation, lut_strength
+    const COLOR_PARAMS_1: [f32; 4] = [1.2, 0.3, 0.8, 0.5]; // exposure, contrast, saturation, lut_strength
     const COLOR_PARAMS_2: [f32; 4] = [1.05, 1.0, 0.95, 2.0]; // wb r/g/b, lut_size
     const COLOR_PARAMS_3: [f32; 4] = [0.0, 1.0, 0.3, -0.2]; // domain_min, domain_max, shadows, highlights
 
@@ -1131,7 +1150,7 @@ mod cross_backend_color_tests {
         let lut = inverting_lut();
         let cp = ColorKernelParams {
             exposure_gain:     COLOR_PARAMS_1[0],
-            contrast_factor:   COLOR_PARAMS_1[1],
+            contrast:          COLOR_PARAMS_1[1],
             saturation_factor: COLOR_PARAMS_1[2],
             lut_strength:      COLOR_PARAMS_1[3],
             wb_gains:          [COLOR_PARAMS_2[0], COLOR_PARAMS_2[1], COLOR_PARAMS_2[2]],
@@ -1140,6 +1159,7 @@ mod cross_backend_color_tests {
             lut_size:          COLOR_PARAMS_2[3] as u32,
             domain_min:        COLOR_PARAMS_3[0],
             domain_max:        COLOR_PARAMS_3[1],
+            source_slog3:      false,
         };
         input_pixels().iter().map(|p| {
             let out = apply_color([p[0], p[1], p[2]], &cp, Some(&lut));

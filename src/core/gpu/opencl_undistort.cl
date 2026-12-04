@@ -51,7 +51,7 @@ typedef struct {
     float reserved2;                 // 16
     float4 ewa_coeffs_p;             // 16
     float4 ewa_coeffs_q;             // 16
-    float4 color_params_1;           // 16 - exposure_gain, contrast_factor, saturation_factor, lut_strength
+    float4 color_params_1;           // 16 - exposure_gain, contrast, saturation_factor, lut_strength
     float4 color_params_2;           // 16 - wb_gain_r, wb_gain_g, wb_gain_b, lut_size
     float4 color_params_3;           // 16 - lut_domain_min, lut_domain_max, unused, unused
     float denoise_chroma_sigma;      // 4 - chroma sigma of a packed RGB plane (0: plane is not RGB)
@@ -229,12 +229,58 @@ float3 lut_sample(__global const float *lut_coeffs, float3 rgb, int n, float dom
     return lerp3(c0, c1, f.z);
 }
 
+// Mirrored from EXPOSURE_KNEE and CONTRAST_PIVOT in src/core/color/mod.rs.
+#define EXPOSURE_KNEE 0.75f
+#define CONTRAST_PIVOT 0.42f
+
+float slog3_to_linear(float x) {
+    if (x >= 0.16736099f) {
+        return exp2(((x * 1023.0f - 420.0f) / 261.5f) * 3.3219281f) * 0.19f - 0.01f;
+    }
+    return (x * 1023.0f - 95.0f) * 0.00014761785f;
+}
+
+float linear_to_slog3(float l) {
+    if (l >= 0.01125f) {
+        return (420.0f + log2((l + 0.01f) / 0.19f) * 78.719344f) / 1023.0f;
+    }
+    return (l * 6774.2484f + 95.0f) / 1023.0f;
+}
+
+float contrast_hermite(float t, float m0, float m1) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return (3.0f * t2 - 2.0f * t3) + m0 * (t3 - 2.0f * t2 + t) + m1 * (t3 - t2);
+}
+
+float contrast_gain(float luma, float k) {
+    float l = clamp(luma, 0.0f, 1.0f);
+    if (l > 1e-6f) {
+        float mid = 1.0f + k;
+        float end = 1.0f - k;
+        float curved = l < CONTRAST_PIVOT
+            ? CONTRAST_PIVOT * contrast_hermite(l / CONTRAST_PIVOT, end, mid)
+            : CONTRAST_PIVOT + (1.0f - CONTRAST_PIVOT) * contrast_hermite((l - CONTRAST_PIVOT) / (1.0f - CONTRAST_PIVOT), mid, end);
+        return curved / l;
+    }
+    return 1.0f - k;
+}
+
 float4 apply_color(float4 px, __global const float *lut_coeffs, __global KernelParams *params) {
     float max_value = params->max_pixel_value;
     float inv_max = max_value > 0.0f ? 1.0f / max_value : 1.0f;
     float3 c = px.xyz * inv_max;
+    bool source_slog3 = (params->flags & 16384) != 0;
+    float exposure_gain = params->color_params_1.x;
 
-    // 1. LUT, blended by strength
+    // 1. Exposure on S-Log3 footage, in linear light, before the LUT
+    if (source_slog3 && exposure_gain != 1.0f) {
+        c = (float3)(linear_to_slog3(slog3_to_linear(c.x) * exposure_gain),
+                     linear_to_slog3(slog3_to_linear(c.y) * exposure_gain),
+                     linear_to_slog3(slog3_to_linear(c.z) * exposure_gain));
+    }
+
+    // 2. LUT, blended by strength
     int lut_size = (int)params->color_params_2.w;
     float lut_strength = params->color_params_1.w;
     if ((params->flags & 8192) && lut_size >= 2 && lut_strength > 0.0f) {
@@ -242,16 +288,29 @@ float4 apply_color(float4 px, __global const float *lut_coeffs, __global KernelP
         c = c + (graded - c) * lut_strength;
     }
 
-    // 2. Exposure
-    c = c * params->color_params_1.x;
+    // 3. Exposure on display-referred footage: a gain, plus a highlight shoulder when brightening
+    if (!source_slog3) {
+        float g = exposure_gain;
+        c = c * g;
+        float peak = fmax(fmax(c.x, c.y), c.z);
+        if (g > 1.0f && peak > EXPOSURE_KNEE) {
+            float a = (g - 1.0f) / ((1.0f - EXPOSURE_KNEE) * (g - EXPOSURE_KNEE));
+            float over = peak - EXPOSURE_KNEE;
+            float scale = (EXPOSURE_KNEE + over / (1.0f + a * over)) / peak;
+            c = c * scale;
+        }
+    }
 
-    // 3. White balance
+    // 4. White balance
     c = c * params->color_params_2.xyz;
 
-    // 4. Contrast around mid grey
-    c = (c - (float3)(0.5f)) * params->color_params_1.y + (float3)(0.5f);
+    // 5. Contrast: an S-curve on luma about mid grey, as a single gain
+    float contrast = params->color_params_1.y;
+    if (contrast != 0.0f) {
+        c = c * contrast_gain(0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z, contrast);
+    }
 
-    // 5. Shadows / highlights: a cubic Bezier tone curve on luma, applied as a single gain.
+    // 6. Shadows / highlights: a cubic Bezier tone curve on luma, applied as a single gain.
     // A step-for-step duplicate of `apply_color` in src/core/color/mod.rs, which carries the
     // derivation and the monotonicity bound. Operation order must not be rearranged.
     float tone_luma = clamp(0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z, 0.0f, 1.0f);
@@ -259,7 +318,7 @@ float4 apply_color(float4 px, __global const float *lut_coeffs, __global KernelP
     float tone = 1.0f + params->color_params_3.z * inv_luma * inv_luma + params->color_params_3.w * tone_luma * inv_luma;
     c = c * tone;
 
-    // 6. Saturation around luma
+    // 7. Saturation around luma
     float luma = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
     c = (float3)(luma) + (c - (float3)(luma)) * params->color_params_1.z;
 

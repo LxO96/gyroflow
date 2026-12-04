@@ -1525,6 +1525,10 @@ impl RenderQueue {
                                 {
                                     let settings = stab.gyro.read().file_metadata.read()
                                         .additional_data.get("recording_settings").cloned();
+                                    // Likewise the transfer curve, which decides where exposure
+                                    // is applied: a batch can mix S-Log3 and display-referred clips.
+                                    stab.color.write().source_slog3 = settings.as_ref()
+                                        .map(core::color::builtin_luts::is_slog3).unwrap_or(false);
                                     if let Some(settings) = settings {
                                         let src = core::color::SourceExposure::from_recording_settings(&settings);
                                         let (kelvin, detected) = match src.white_balance_k {

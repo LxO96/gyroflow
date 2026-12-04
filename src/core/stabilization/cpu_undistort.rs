@@ -815,7 +815,7 @@ impl Stabilization {
                 let has_lut = (params.flags & 8192) == 8192;
                 let color_params = crate::color::ColorKernelParams {
                     exposure_gain:     params.color_params_1[0],
-                    contrast_factor:   params.color_params_1[1],
+                    contrast:          params.color_params_1[1],
                     saturation_factor: params.color_params_1[2],
                     lut_strength:      params.color_params_1[3],
                     shadows:           params.color_params_3[2],
@@ -824,6 +824,7 @@ impl Stabilization {
                     lut_size:          params.color_params_2[3] as u32,
                     domain_min:        params.color_params_3[0],
                     domain_max:        params.color_params_3[1],
+                    source_slog3:      (params.flags & 16384) == 16384,
                 };
                 // Built once, outside the pixel loop: `Lut3D` owns a copy of the table, so
                 // constructing it per pixel would allocate on every pixel and tank render perf.
@@ -1285,7 +1286,7 @@ mod color_stage_tests {
     fn params_from(kp: &KernelParams) -> ColorKernelParams {
         ColorKernelParams {
             exposure_gain:     kp.color_params_1[0],
-            contrast_factor:   kp.color_params_1[1],
+            contrast:          kp.color_params_1[1],
             saturation_factor: kp.color_params_1[2],
             lut_strength:      kp.color_params_1[3],
             shadows:           kp.color_params_3[2],
@@ -1294,6 +1295,7 @@ mod color_stage_tests {
             lut_size:          kp.color_params_2[3] as u32,
             domain_min:        kp.color_params_3[0],
             domain_max:        kp.color_params_3[1],
+            source_slog3:      false,
         }
     }
 
@@ -1315,7 +1317,7 @@ mod color_stage_tests {
         // One stop up on quarter grey lands on half grey. Every other stage is neutralised,
         // the tone-region pair included - they are non-zero above precisely so the assertions
         // on them mean something.
-        let out = apply_color([0.25, 0.25, 0.25], &ColorKernelParams { contrast_factor: 1.0, saturation_factor: 1.0, wb_gains: [1.0; 3], shadows: 0.0, highlights: 0.0, ..cp }, None);
+        let out = apply_color([0.25, 0.25, 0.25], &ColorKernelParams { contrast: 0.0, saturation_factor: 1.0, wb_gains: [1.0; 3], shadows: 0.0, highlights: 0.0, ..cp }, None);
         assert!((out[0] - 0.5).abs() < 1e-6, "was {}", out[0]);
     }
 
@@ -1353,7 +1355,7 @@ mod color_stage_tests {
         let coeffs = crate::stabilization::build_coeffs_buffer(Some(&lut));
         assert_eq!(coeffs.len(), crate::stabilization::LUT_DATA_OFFSET + 24, "LUT payload not appended where undistort_image_cpu expects to slice it");
 
-        let color_params_1 = [1.2f32, 1.1, 0.8, 0.5]; // exposure_gain, contrast_factor, saturation_factor, lut_strength
+        let color_params_1 = [1.2f32, 0.3, 0.8, 0.5]; // exposure_gain, contrast, saturation_factor, lut_strength
         let color_params_2 = [1.05f32, 1.0, 0.95, 2.0]; // wb_gain_r/g/b, lut_size
         let color_params_3 = [0.0f32, 1.0, 0.3, -0.2]; // domain_min, domain_max, shadows, highlights
 
@@ -1425,7 +1427,7 @@ mod color_stage_tests {
         // called directly with the same params/LUT on the same (identity-resampled) input.
         let cp = ColorKernelParams {
             exposure_gain:     color_params_1[0],
-            contrast_factor:   color_params_1[1],
+            contrast:          color_params_1[1],
             saturation_factor: color_params_1[2],
             lut_strength:      color_params_1[3],
             wb_gains:          [color_params_2[0], color_params_2[1], color_params_2[2]],
@@ -1434,6 +1436,7 @@ mod color_stage_tests {
             lut_size:          color_params_2[3] as u32,
             domain_min:        color_params_3[0],
             domain_max:        color_params_3[1],
+            source_slog3:      false,
         };
         for (i, p) in input_pixels.iter().enumerate() {
             assert_ne!(enabled[i], disabled[i], "pixel {i} identical with colour enabled vs disabled");

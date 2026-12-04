@@ -82,7 +82,7 @@ pub struct KernelParams {
     pub reserved2:                f32, // 16
     pub ewa_coeffs_p:             Vec4, // 16
     pub ewa_coeffs_q:             Vec4, // 16
-    pub color_params_1:           Vec4, // 16 - exposure_gain, contrast_factor, saturation_factor, lut_strength
+    pub color_params_1:           Vec4, // 16 - exposure_gain, contrast, saturation_factor, lut_strength
     pub color_params_2:           Vec4, // 16 - wb_gain_r, wb_gain_g, wb_gain_b, lut_size
     pub color_params_3:           Vec4, // 16 - lut_domain_min, lut_domain_max, unused, unused
     pub denoise_chroma_sigma:     f32, // 4 - chroma sigma of a packed RGB plane (0: plane is not RGB)

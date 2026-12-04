@@ -69,12 +69,67 @@ fn lut_sample(coeffs: &[f32], rgb: Vec3, n: i32, domain_min: f32, domain_max: f3
     lerp3(c0, c1, f.z)
 }
 
+/// Mirrored from `EXPOSURE_KNEE` and `CONTRAST_PIVOT` in src/core/color/mod.rs.
+const EXPOSURE_KNEE: f32 = 0.75;
+const CONTRAST_PIVOT: f32 = 0.42;
+/// `KernelParamsFlags::SOURCE_SLOG3`.
+const SOURCE_SLOG3: i32 = 16384;
+
+fn slog3_to_linear(x: f32) -> f32 {
+    if x >= 0.16736099 {
+        (((x * 1023.0 - 420.0) / 261.5) * 3.3219281).exp2() * 0.19 - 0.01
+    } else {
+        (x * 1023.0 - 95.0) * 0.00014761785
+    }
+}
+
+fn linear_to_slog3(l: f32) -> f32 {
+    if l >= 0.01125 {
+        (420.0 + ((l + 0.01) / 0.19).log2() * 78.719344) / 1023.0
+    } else {
+        (l * 6774.2484 + 95.0) / 1023.0
+    }
+}
+
+fn hermite(t: f32, m0: f32, m1: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    (3.0 * t2 - 2.0 * t3) + m0 * (t3 - 2.0 * t2 + t) + m1 * (t3 - t2)
+}
+
+fn contrast_gain(luma: f32, k: f32) -> f32 {
+    let l = luma.clamp(0.0, 1.0);
+    if l > 1e-6 {
+        let mid = 1.0 + k;
+        let end = 1.0 - k;
+        let curved = if l < CONTRAST_PIVOT {
+            CONTRAST_PIVOT * hermite(l / CONTRAST_PIVOT, end, mid)
+        } else {
+            CONTRAST_PIVOT + (1.0 - CONTRAST_PIVOT) * hermite((l - CONTRAST_PIVOT) / (1.0 - CONTRAST_PIVOT), mid, end)
+        };
+        curved / l
+    } else {
+        1.0 - k
+    }
+}
+
 pub fn apply_color(px: Vec4, coeffs: &[f32], params: &KernelParams) -> Vec4 {
     let max_value = params.max_pixel_value;
     let inv_max = if max_value > 0.0 { 1.0 / max_value } else { 1.0 };
     let mut c = px.xyz() * inv_max;
+    let source_slog3 = (params.flags & SOURCE_SLOG3) != 0;
+    let exposure_gain = params.color_params_1.x;
 
-    // 1. LUT, blended by strength
+    // 1. Exposure on S-Log3 footage, in linear light, before the LUT
+    if source_slog3 && exposure_gain != 1.0 {
+        c = Vec3::new(
+            linear_to_slog3(slog3_to_linear(c.x) * exposure_gain),
+            linear_to_slog3(slog3_to_linear(c.y) * exposure_gain),
+            linear_to_slog3(slog3_to_linear(c.z) * exposure_gain),
+        );
+    }
+
+    // 2. LUT, blended by strength
     let lut_size = params.color_params_2.w as i32;
     let lut_strength = params.color_params_1.w;
     // The length check mirrors the CPU path, which slices the LUT out of the coeffs buffer
@@ -93,16 +148,29 @@ pub fn apply_color(px: Vec4, coeffs: &[f32], params: &KernelParams) -> Vec4 {
         c = c + (graded - c) * lut_strength;
     }
 
-    // 2. Exposure
-    c = c * params.color_params_1.x;
+    // 3. Exposure on display-referred footage: a gain, plus a highlight shoulder when brightening
+    if !source_slog3 {
+        let g = exposure_gain;
+        c = c * g;
+        let peak = c.x.max(c.y).max(c.z);
+        if g > 1.0 && peak > EXPOSURE_KNEE {
+            let a = (g - 1.0) / ((1.0 - EXPOSURE_KNEE) * (g - EXPOSURE_KNEE));
+            let over = peak - EXPOSURE_KNEE;
+            let scale = (EXPOSURE_KNEE + over / (1.0 + a * over)) / peak;
+            c = c * scale;
+        }
+    }
 
-    // 3. White balance
+    // 4. White balance
     c = c * Vec3::new(params.color_params_2.x, params.color_params_2.y, params.color_params_2.z);
 
-    // 4. Contrast around mid grey
-    c = (c - Vec3::splat(0.5)) * params.color_params_1.y + Vec3::splat(0.5);
+    // 5. Contrast: an S-curve on luma about mid grey, as a single gain
+    let contrast = params.color_params_1.y;
+    if contrast != 0.0 {
+        c = c * contrast_gain(0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z, contrast);
+    }
 
-    // 5. Shadows / highlights: a cubic Bezier tone curve on luma, applied as a single gain.
+    // 6. Shadows / highlights: a cubic Bezier tone curve on luma, applied as a single gain.
     // A step-for-step duplicate of `apply_color` in src/core/color/mod.rs, which carries the
     // derivation and the monotonicity bound. Operation order must not be rearranged.
     let tone_luma = (0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z).clamp(0.0, 1.0);
@@ -110,7 +178,7 @@ pub fn apply_color(px: Vec4, coeffs: &[f32], params: &KernelParams) -> Vec4 {
     let tone = 1.0 + params.color_params_3.z * inv_luma * inv_luma + params.color_params_3.w * tone_luma * inv_luma;
     c = c * tone;
 
-    // 6. Saturation around luma
+    // 7. Saturation around luma
     let luma = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
     c = Vec3::splat(luma) + (c - Vec3::splat(luma)) * params.color_params_1.z;
 

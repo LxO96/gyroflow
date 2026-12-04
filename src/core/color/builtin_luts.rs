@@ -39,6 +39,15 @@ pub fn for_gamma_equation(gamma_equation: &str) -> Option<&'static BuiltinLut> {
     None
 }
 
+/// Whether the clip was recorded in S-Log3, whatever its gamut. The curve alone is what decides
+/// how exposure has to be applied (`ColorAdjustments::source_slog3`), so unlike the LUT match
+/// this does not care about primaries.
+pub fn is_slog3(settings: &serde_json::Value) -> bool {
+    settings.get("Gamma equation").and_then(|x| x.as_str()).map(|g| {
+        g.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase().contains("slog3")
+    }).unwrap_or(false)
+}
+
 /// Reads the gamma from a clip's `recording_settings` object.
 pub fn for_recording_settings(settings: &serde_json::Value) -> Option<&'static BuiltinLut> {
     settings.get("Gamma equation").and_then(|x| x.as_str()).and_then(for_gamma_equation)
@@ -79,5 +88,14 @@ mod tests {
         assert!(for_recording_settings(&s).is_some());
         assert!(for_recording_settings(&serde_json::json!({})).is_none());
         assert!(for_recording_settings(&serde_json::Value::Null).is_none());
+    }
+
+    #[test]
+    fn slog3_is_detected_for_either_gamut() {
+        assert!(is_slog3(&serde_json::json!({ "Gamma equation": "S-Gamut3.Cine/S-Log3" })));
+        assert!(is_slog3(&serde_json::json!({ "Gamma equation": "S-Gamut3/S-Log3" })));
+        assert!(!is_slog3(&serde_json::json!({ "Gamma equation": "S-Gamut/S-Log2" })));
+        assert!(!is_slog3(&serde_json::json!({ "Gamma equation": "HLG" })));
+        assert!(!is_slog3(&serde_json::Value::Null));
     }
 }

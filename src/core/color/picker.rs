@@ -10,11 +10,11 @@
 //! in [`apply_color`](super::apply_color) rescues it:
 //!
 //! ```text
-//!   LUT -> exposure -> WHITE BALANCE -> contrast -> tone -> saturation
+//!   (S-Log3 exposure) -> LUT -> exposure -> WHITE BALANCE -> contrast -> tone -> saturation
 //! ```
 //!
-//! Everything *below* white balance preserves neutrality in both directions. Contrast is the same
-//! affine map on each channel, the tone curve is one scalar gain on all three, and saturation
+//! Everything *below* white balance preserves neutrality in both directions. Contrast and the
+//! tone curve are each one scalar gain on all three channels, and saturation
 //! collapses toward luma. So a pixel is neutral on screen exactly when it is neutral immediately
 //! after white balance - which means the picker never has to invert the LUT or the exposure gain.
 //! It only has to undo four stages - the three below white balance, all of which invert exactly,
@@ -46,7 +46,7 @@ pub enum PickError {
     /// One or more channels are at or near the top of the range. A clipped channel has lost the
     /// very ratio the solve depends on: it reads the same whatever the real value was.
     Clipped,
-    /// The grade cannot be undone: a saturation or contrast slider is at the bottom of its range,
+    /// The grade cannot be undone: the saturation slider is at the bottom of its range,
     /// where the stage maps every input to the same output and no inverse exists.
     GradeNotInvertible,
 }
@@ -57,7 +57,7 @@ impl PickError {
         match self {
             Self::TooDark   => "That patch is too dark to read a colour from. Pick a brighter grey.",
             Self::Clipped   => "That patch is clipped. Pick a grey that isn't blown out.",
-            Self::GradeNotInvertible => "Saturation or contrast is at its minimum, so the picked colour can't be traced back.",
+            Self::GradeNotInvertible => "Saturation is at its minimum, so the picked colour can't be traced back.",
         }
     }
 }
@@ -168,13 +168,13 @@ pub fn average_patch(width: i32, height: i32, rect: [f64; 4], read: impl Fn(u32,
 
 /// Undo saturation, the tone curve and contrast, recovering the value white balance produced.
 ///
-/// The inverse of stages 4-6 of [`apply_color`](super::apply_color), in reverse order. Exposed
+/// The inverse of stages 5-7 of [`apply_color`](super::apply_color), in reverse order. Exposed
 /// (and tested) on its own because getting it wrong is silent: the solve would still return a
 /// plausible-looking temperature that simply does not neutralise the patch.
 pub fn undo_stages_below_white_balance(displayed: [f64; 3], p: &ColorKernelParams) -> Result<[f64; 3], PickError> {
     let mut c = displayed;
 
-    // 6. Saturation: `out = L + (c - L) * s`, and because the weights sum to 1 this map leaves
+    // 7. Saturation: `out = L + (c - L) * s`, and because the weights sum to 1 this map leaves
     //    luma alone - `luma(out) == luma(c)`. So L is readable straight off the sampled pixel and
     //    the inverse is a division, with no need to know the original.
     let s = p.saturation_factor as f64;
@@ -182,7 +182,7 @@ pub fn undo_stages_below_white_balance(displayed: [f64; 3], p: &ColorKernelParam
     let l = luma(c);
     for v in &mut c { *v = l + (*v - l) / s; }
 
-    // 5. Tone: `out = c * tone(luma(c))`, one gain on all three channels, so `luma(out) =
+    // 6. Tone: `out = c * tone(luma(c))`, one gain on all three channels, so `luma(out) =
     //    luma(c) * tone(luma(c))`. That is a single equation in the single unknown `luma(c)`;
     //    solve it and the gain follows. Bisection rather than algebra because `tone` is a cubic
     //    in the unknown and the closed form is not worth the reading.
@@ -191,12 +191,27 @@ pub fn undo_stages_below_white_balance(displayed: [f64; 3], p: &ColorKernelParam
     if gain.abs() < 1e-6 { return Err(PickError::GradeNotInvertible); }
     for v in &mut c { *v /= gain; }
 
-    // 4. Contrast around mid grey, the same affine map on every channel.
-    let k = p.contrast_factor as f64;
-    if k.abs() < 1e-4 { return Err(PickError::GradeNotInvertible); }
-    for v in &mut c { *v = (*v - 0.5) / k + 0.5; }
+    // 5. Contrast: like the tone stage, one gain chosen by the luma going in. The curve is
+    //    monotonic with end slopes of at least `1 - CONTRAST_REACH`, so it always inverts.
+    let gain = solve_contrast_gain(luma(c), p.contrast);
+    for v in &mut c { *v /= gain; }
 
     Ok(c)
+}
+
+/// Given the luma the contrast stage *produced*, recover the gain it applied.
+fn solve_contrast_gain(y_out: f64, k: f32) -> f64 {
+    if k == 0.0 { return 1.0; }
+    let gain_at = |y: f64| super::contrast_gain(y as f32, k) as f64;
+    // Outside 0..1 the stage clamps its luma: the gain is `1 - k` below black and 1 above white.
+    if y_out <= 0.0 { return gain_at(0.0); }
+    if y_out >= 1.0 { return 1.0; }
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if mid * gain_at(mid) < y_out { lo = mid; } else { hi = mid; }
+    }
+    gain_at(0.5 * (lo + hi))
 }
 
 /// Given the luma the tone stage *produced*, recover the gain it applied.

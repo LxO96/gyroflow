@@ -49,7 +49,7 @@ struct KernelParams {
     reserved2:                f32, // 16
     ewa_coeffs_p:             vec4<f32>, // 16
     ewa_coeffs_q:             vec4<f32>, // 16
-    color_params_1:           vec4<f32>, // 16 - exposure_gain, contrast_factor, saturation_factor, lut_strength
+    color_params_1:           vec4<f32>, // 16 - exposure_gain, contrast, saturation_factor, lut_strength
     color_params_2:           vec4<f32>, // 16 - wb_gains.r, wb_gains.g, wb_gains.b, lut_size
     color_params_3:           vec4<f32>, // 16 - domain_min, domain_max, unused, unused
     denoise_chroma_sigma:     f32, // 4 - chroma sigma of a packed RGB plane (0: plane is not RGB)
@@ -176,11 +176,61 @@ fn lut_sample(rgb: vec3<f32>, n: i32, domain_min: f32, domain_max: f32) -> vec3<
     return lerp3(c0, c1, f.z);
 }
 
+// Mirrored from EXPOSURE_KNEE and CONTRAST_PIVOT in src/core/color/mod.rs.
+const EXPOSURE_KNEE: f32 = 0.75;
+const CONTRAST_PIVOT: f32 = 0.42;
+
+fn slog3_to_linear(x: f32) -> f32 {
+    if (x >= 0.16736099) {
+        return exp2(((x * 1023.0 - 420.0) / 261.5) * 3.3219281) * 0.19 - 0.01;
+    }
+    return (x * 1023.0 - 95.0) * 0.00014761785;
+}
+
+fn linear_to_slog3(l: f32) -> f32 {
+    if (l >= 0.01125) {
+        return (420.0 + log2((l + 0.01) / 0.19) * 78.719344) / 1023.0;
+    }
+    return (l * 6774.2484 + 95.0) / 1023.0;
+}
+
+fn contrast_hermite(t: f32, m0: f32, m1: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return (3.0 * t2 - 2.0 * t3) + m0 * (t3 - 2.0 * t2 + t) + m1 * (t3 - t2);
+}
+
+fn contrast_gain(luma: f32, k: f32) -> f32 {
+    let l = clamp(luma, 0.0, 1.0);
+    if (l > 1e-6) {
+        let mid = 1.0 + k;
+        let end = 1.0 - k;
+        var curved: f32;
+        if (l < CONTRAST_PIVOT) {
+            curved = CONTRAST_PIVOT * contrast_hermite(l / CONTRAST_PIVOT, end, mid);
+        } else {
+            curved = CONTRAST_PIVOT + (1.0 - CONTRAST_PIVOT) * contrast_hermite((l - CONTRAST_PIVOT) / (1.0 - CONTRAST_PIVOT), mid, end);
+        }
+        return curved / l;
+    }
+    return 1.0 - k;
+}
+
 fn apply_color(px: vec4<f32>, max_value: f32) -> vec4<f32> {
     let inv_max = select(1.0, 1.0 / max_value, max_value > 0.0);
     var c = px.xyz * inv_max;
+    let source_slog3 = bool(flags & 16384);
+    let exposure_gain = params.color_params_1.x;
 
-    // 1. LUT, blended by strength
+    // 1. Exposure on S-Log3 footage, in linear light, before the LUT
+    if (source_slog3 && exposure_gain != 1.0) {
+        c = vec3<f32>(
+            linear_to_slog3(slog3_to_linear(c.x) * exposure_gain),
+            linear_to_slog3(slog3_to_linear(c.y) * exposure_gain),
+            linear_to_slog3(slog3_to_linear(c.z) * exposure_gain));
+    }
+
+    // 2. LUT, blended by strength
     let lut_size = i32(params.color_params_2.w);
     let lut_strength = params.color_params_1.w;
     if (bool(flags & 8192) && lut_size >= 2 && lut_strength > 0.0) {
@@ -188,16 +238,29 @@ fn apply_color(px: vec4<f32>, max_value: f32) -> vec4<f32> {
         c = c + (graded - c) * lut_strength;
     }
 
-    // 2. Exposure
-    c = c * params.color_params_1.x;
+    // 3. Exposure on display-referred footage: a gain, plus a highlight shoulder when brightening
+    if (!source_slog3) {
+        let g = exposure_gain;
+        c = c * g;
+        let peak = max(max(c.x, c.y), c.z);
+        if (g > 1.0 && peak > EXPOSURE_KNEE) {
+            let a = (g - 1.0) / ((1.0 - EXPOSURE_KNEE) * (g - EXPOSURE_KNEE));
+            let over = peak - EXPOSURE_KNEE;
+            let scale = (EXPOSURE_KNEE + over / (1.0 + a * over)) / peak;
+            c = c * scale;
+        }
+    }
 
-    // 3. White balance
+    // 4. White balance
     c = c * params.color_params_2.xyz;
 
-    // 4. Contrast around mid grey
-    c = (c - vec3<f32>(0.5)) * params.color_params_1.y + vec3<f32>(0.5);
+    // 5. Contrast: an S-curve on luma about mid grey, as a single gain
+    let contrast = params.color_params_1.y;
+    if (contrast != 0.0) {
+        c = c * contrast_gain(0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z, contrast);
+    }
 
-    // 5. Shadows / highlights: a cubic Bezier tone curve on luma, applied as a single gain.
+    // 6. Shadows / highlights: a cubic Bezier tone curve on luma, applied as a single gain.
     // A step-for-step duplicate of `apply_color` in src/core/color/mod.rs, which carries the
     // derivation and the monotonicity bound. Operation order must not be rearranged.
     let tone_luma = clamp(0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z, 0.0, 1.0);
@@ -205,7 +268,7 @@ fn apply_color(px: vec4<f32>, max_value: f32) -> vec4<f32> {
     let tone = 1.0 + params.color_params_3.z * inv_luma * inv_luma + params.color_params_3.w * tone_luma * inv_luma;
     c = c * tone;
 
-    // 6. Saturation around luma
+    // 7. Saturation around luma
     let luma = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
     c = vec3<f32>(luma) + (c - vec3<f32>(luma)) * params.color_params_1.z;
 

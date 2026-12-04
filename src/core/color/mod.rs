@@ -45,11 +45,25 @@ pub const MAX_EXPOSURE: f64 =  5.0;
 /// quarter of a typical frame clipped to flat white, which is what read as a sudden loss of
 /// contrast. Dividing the stops by the gamma first makes a stop a stop.
 ///
-/// It is an assumption, and it is only right for display-referred input. On ungraded log
-/// footage a multiply acts as a gamma change rather than an exposure change whatever constant
-/// is used; fixing that means reading the source's transfer function, which the recording
-/// metadata does carry ("Gamma equation") but nothing here reads yet.
+/// It is an assumption, and it is only right for display-referred input. On log footage a
+/// multiply acts as a gamma change rather than an exposure change whatever constant is used,
+/// which is why S-Log3 sources (`source_slog3`) take a different path: exposure is applied as
+/// a true linear-light gain before the LUT. See `apply_color`.
 pub const DISPLAY_GAMMA: f64 = 2.2;
+
+/// Where the display-referred exposure shoulder starts. Below this an exposure push is a pure
+/// gain; above it the brightest channel is compressed so that what was source white lands
+/// exactly on 1.0 instead of clipping. See `apply_color`, stage 3.
+pub const EXPOSURE_KNEE: f32 = 0.75;
+
+/// The contrast pivot: mid grey (18% reflectance) as Rec.709 encodes it, roughly. Pivoting at
+/// 0.5 instead - well above mid grey - made every contrast push brighten the picture too.
+pub const CONTRAST_PIVOT: f32 = 0.42;
+
+/// How far a full-scale contrast slider tilts the curve: the slope at the pivot becomes
+/// `1 + CONTRAST_REACH` and the slope at black and white `1 - CONTRAST_REACH`. Must stay below
+/// 1 so the end slopes stay positive and the curve monotonic.
+pub const CONTRAST_REACH: f64 = 0.5;
 
 #[derive(Debug, Clone)]
 pub struct ColorAdjustments {
@@ -68,6 +82,9 @@ pub struct ColorAdjustments {
     pub lut: Option<Arc<Lut3D>>,
     pub lut_path: Option<String>,
     pub lut_name: Option<String>,
+    /// The clip is S-Log3, read from its recording metadata. Not a user setting and not
+    /// saved: it follows whichever file is loaded. It decides where exposure is applied.
+    pub source_slog3: bool,
     /// What the *exported file* declares itself to be. Tags only - never affects a pixel,
     /// and deliberately absent from `get_checksum` so changing it cannot invalidate the
     /// preview or trigger a recompute.
@@ -97,6 +114,7 @@ impl Default for ColorAdjustments {
             lut: None,
             lut_path: None,
             lut_name: None,
+            source_slog3: false,
             output_color_space: OutputColorSpace::default(),
             output_range: OutputRange::default(),
         }
@@ -145,8 +163,10 @@ pub const TONE_REGION_STRENGTH: f64 = 0.30;
 /// it has all been done in Rust by the time this struct is built.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ColorKernelParams {
+    /// A gain on linear light for S-Log3 sources, on the display-encoded signal otherwise.
     pub exposure_gain: f32,
-    pub contrast_factor: f32,
+    /// Contrast slider times `CONTRAST_REACH`; 0 is neutral. See `contrast_curve`.
+    pub contrast: f32,
     pub saturation_factor: f32,
     /// Bezier control weights, already multiplied by 3 * `TONE_REGION_STRENGTH`. The kernels
     /// form `1 + shadows*(1-l)^2 + highlights*l*(1-l)` and multiply by it.
@@ -157,6 +177,8 @@ pub struct ColorKernelParams {
     pub lut_size: u32,
     pub domain_min: f32,
     pub domain_max: f32,
+    /// Kernel flag `SOURCE_SLOG3`: exposure goes through S-Log3 before the LUT.
+    pub source_slog3: bool,
 }
 
 impl ColorAdjustments {
@@ -240,9 +262,11 @@ impl ColorAdjustments {
     /// into the unbounded `NumberField`, lands here raw. Unclamped, the exposure gain reaches
     /// `+inf` around 2250 stops and renders a white frame with no diagnostic.
     pub fn to_kernel_params(&self, s: ResolvedScalars) -> ColorKernelParams {
+        let stops = s.exposure.clamp(MIN_EXPOSURE, MAX_EXPOSURE);
         ColorKernelParams {
-            exposure_gain:     (s.exposure.clamp(MIN_EXPOSURE, MAX_EXPOSURE) / DISPLAY_GAMMA).exp2() as f32,
-            contrast_factor:   (1.0 + s.contrast.clamp(-1.0, 1.0)) as f32,
+            // On S-Log3 the gain is applied to decoded linear light, so a stop is simply 2x.
+            exposure_gain:     (if self.source_slog3 { stops } else { stops / DISPLAY_GAMMA }).exp2() as f32,
+            contrast:          (s.contrast.clamp(-1.0, 1.0) * CONTRAST_REACH) as f32,
             saturation_factor: (1.0 + s.saturation.clamp(-1.0, 1.0)) as f32,
             shadows:           (s.shadows.clamp(-1.0, 1.0)    * 3.0 * TONE_REGION_STRENGTH) as f32,
             highlights:        (s.highlights.clamp(-1.0, 1.0) * 3.0 * TONE_REGION_STRENGTH) as f32,
@@ -251,6 +275,7 @@ impl ColorAdjustments {
             lut_size:          self.lut.as_ref().map(|l| l.size).unwrap_or(0),
             domain_min:        self.lut.as_ref().map(|l| l.domain_min).unwrap_or(0.0),
             domain_max:        self.lut.as_ref().map(|l| l.domain_max).unwrap_or(1.0),
+            source_slog3:      self.source_slog3,
         }
     }
 
@@ -259,6 +284,7 @@ impl ColorAdjustments {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         h.write_u8(self.enabled as u8);
         h.write_u8(self.bake_in_render as u8);
+        h.write_u8(self.source_slog3 as u8);
         for v in [self.exposure, self.contrast, self.saturation, self.shadows, self.highlights, self.source_kelvin, self.target_kelvin, self.tint, self.lut_strength] {
             h.write_u64(v.to_bits());
         }
@@ -270,11 +296,74 @@ impl ColorAdjustments {
 /// The reference colour stage. Every kernel implementation mirrors this
 /// arithmetic exactly; cross-backend tests compare against it.
 ///
-/// Input and output are display-referred RGB in 0..1.
+/// Sony S-Log3 code value (0..1 of the full 10-bit range) to linear reflectance, 0.18 = mid
+/// grey. Written with `exp2` and literal constants rather than `powf(10, ..)` so that every
+/// kernel can spell it identically.
+pub fn slog3_to_linear(x: f32) -> f32 {
+    if x >= 0.16736099 {
+        (((x * 1023.0 - 420.0) / 261.5) * 3.3219281).exp2() * 0.19 - 0.01
+    } else {
+        (x * 1023.0 - 95.0) * 0.00014761785
+    }
+}
+
+/// The inverse of [`slog3_to_linear`].
+pub fn linear_to_slog3(l: f32) -> f32 {
+    if l >= 0.01125 {
+        (420.0 + ((l + 0.01) / 0.19).log2() * 78.719344) / 1023.0
+    } else {
+        (l * 6774.2484 + 95.0) / 1023.0
+    }
+}
+
+/// The contrast curve on luma: a pair of cubic Hermite segments meeting at `CONTRAST_PIVOT`.
+///
+/// Black and white are pinned at 0 and 1, the pivot does not move, and the slopes are
+/// `1 + k` at the pivot and `1 - k` at both ends. So a push steepens the midtones and eases
+/// off toward black and white instead of clipping them - the old affine `(c - 0.5) * k + 0.5`
+/// threw away everything below 0.25 and above 0.75 at full strength. With both slopes in
+/// 0.5..1.5 the segments are monotonic (Fritsch-Carlson), so no setting can invert a tone.
+pub fn contrast_curve(l: f32, k: f32) -> f32 {
+    let hermite = |t: f32, m0: f32, m1: f32| {
+        let t2 = t * t;
+        let t3 = t2 * t;
+        (3.0 * t2 - 2.0 * t3) + m0 * (t3 - 2.0 * t2 + t) + m1 * (t3 - t2)
+    };
+    let mid = 1.0 + k;
+    let end = 1.0 - k;
+    if l < CONTRAST_PIVOT {
+        CONTRAST_PIVOT * hermite(l / CONTRAST_PIVOT, end, mid)
+    } else {
+        CONTRAST_PIVOT + (1.0 - CONTRAST_PIVOT) * hermite((l - CONTRAST_PIVOT) / (1.0 - CONTRAST_PIVOT), mid, end)
+    }
+}
+
+/// The gain the contrast stage applies to a pixel of this (unclamped) luma.
+///
+/// Applied as one gain on all three channels, like the tone stage, so contrast changes
+/// brightness and leaves the channel ratios - hue and saturation - alone. The per-channel
+/// stretch it replaces pushed saturation up with every step. Near black the gain tends to the
+/// end slope, `1 - k`, so it stays finite.
+pub fn contrast_gain(luma: f32, k: f32) -> f32 {
+    let l = luma.clamp(0.0, 1.0);
+    if l > 1e-6 { contrast_curve(l, k) / l } else { 1.0 - k }
+}
+
+/// Input and output are RGB in 0..1: display-referred, or S-Log3 code values when
+/// `p.source_slog3` is set (then the LUT is what makes it display-referred).
 pub fn apply_color(rgb: [f32; 3], p: &ColorKernelParams, lut: Option<&Lut3D>) -> [f32; 3] {
     let mut c = rgb;
 
-    // 1. LUT, blended by strength
+    // 1. Exposure on S-Log3 footage: decode to linear light, apply a true gain, re-encode,
+    //    all before the LUT. A stop is then exactly what the camera would have recorded one
+    //    stop up, and the LUT's own highlight roll-off - designed for exactly this signal -
+    //    gives the shoulder. After the LUT the same push could only stretch an image whose
+    //    highlights were already compressed, which is what read as unnatural.
+    if p.source_slog3 && p.exposure_gain != 1.0 {
+        for i in 0..3 { c[i] = linear_to_slog3(slog3_to_linear(c[i]) * p.exposure_gain); }
+    }
+
+    // 2. LUT, blended by strength
     if let Some(lut) = lut {
         if p.lut_strength > 0.0 {
             let graded = sample_trilinear(lut, c);
@@ -282,16 +371,34 @@ pub fn apply_color(rgb: [f32; 3], p: &ColorKernelParams, lut: Option<&Lut3D>) ->
         }
     }
 
-    // 2. Exposure
-    for i in 0..3 { c[i] *= p.exposure_gain; }
+    // 3. Exposure on display-referred footage: a gain, plus a highlight shoulder when
+    //    brightening. The shoulder compresses the brightest channel above `EXPOSURE_KNEE`
+    //    along a rational curve chosen so that source white lands exactly on 1.0, and scales
+    //    all three channels by the same factor, so a bright colour keeps its hue instead of
+    //    clipping one channel at a time (skies going cyan, skin going yellow). `a` is 0 at
+    //    unity gain, so the shoulder fades in continuously from 0 EV.
+    if !p.source_slog3 {
+        let g = p.exposure_gain;
+        for i in 0..3 { c[i] *= g; }
+        let peak = c[0].max(c[1]).max(c[2]);
+        if g > 1.0 && peak > EXPOSURE_KNEE {
+            let a = (g - 1.0) / ((1.0 - EXPOSURE_KNEE) * (g - EXPOSURE_KNEE));
+            let over = peak - EXPOSURE_KNEE;
+            let scale = (EXPOSURE_KNEE + over / (1.0 + a * over)) / peak;
+            for i in 0..3 { c[i] *= scale; }
+        }
+    }
 
-    // 3. White balance
+    // 4. White balance
     for i in 0..3 { c[i] *= p.wb_gains[i]; }
 
-    // 4. Contrast around mid grey
-    for i in 0..3 { c[i] = (c[i] - 0.5) * p.contrast_factor + 0.5; }
+    // 5. Contrast: an S-curve on luma about mid grey, as a single gain. See `contrast_curve`.
+    if p.contrast != 0.0 {
+        let gain = contrast_gain(0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2], p.contrast);
+        for i in 0..3 { c[i] *= gain; }
+    }
 
-    // 5. Shadows / highlights: a cubic tone curve on luma, applied as a single gain.
+    // 6. Shadows / highlights: a cubic tone curve on luma, applied as a single gain.
     //
     // The curve is `l + shadows*3l(1-l)^2 + highlights*3l^2(1-l)` - the two middle Bernstein
     // basis functions, i.e. a cubic Bezier whose endpoints are pinned at 0 and 1. Both terms
@@ -323,7 +430,7 @@ pub fn apply_color(rgb: [f32; 3], p: &ColorKernelParams, lut: Option<&Lut3D>) ->
     let tone = 1.0 + p.shadows * inv_luma * inv_luma + p.highlights * tone_luma * inv_luma;
     for i in 0..3 { c[i] *= tone; }
 
-    // 6. Saturation around luma
+    // 7. Saturation around luma
     let luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     for i in 0..3 { c[i] = luma + (c[i] - luma) * p.saturation_factor; }
 
@@ -375,10 +482,116 @@ mod tests {
     #[test]
     fn contrast_pivots_around_mid_grey() {
         let p = ColorAdjustments::default().to_kernel_params(ResolvedScalars { contrast: 0.5, ..Default::default() });
-        let mid = apply_color([0.5, 0.5, 0.5], &p, None);
-        assert!((mid[0] - 0.5).abs() < 1e-6, "mid grey must not move, was {}", mid[0]);
+        let v = CONTRAST_PIVOT;
+        let mid = apply_color([v, v, v], &p, None);
+        assert!((mid[0] - v).abs() < 1e-6, "mid grey must not move, was {}", mid[0]);
         assert!(apply_color([0.75, 0.75, 0.75], &p, None)[0] > 0.75);
         assert!(apply_color([0.25, 0.25, 0.25], &p, None)[0] < 0.25);
+    }
+
+    /// The complaint that prompted the S-curve: the affine contrast clipped a quarter of the
+    /// range at each end at full strength. Now black and white are pinned and nothing between
+    /// them reaches either, at any setting.
+    #[test]
+    fn full_contrast_pins_the_ends_and_clips_nothing_between() {
+        for contrast in [-1.0, -0.5, 0.5, 1.0] {
+            let p = ColorAdjustments::default().to_kernel_params(ResolvedScalars { contrast, ..Default::default() });
+            assert!(apply_color([0.0; 3], &p, None)[0].abs() < 1e-6, "black moved at {contrast}");
+            assert!((apply_color([1.0; 3], &p, None)[0] - 1.0).abs() < 1e-6, "white moved at {contrast}");
+            for v in [0.03f32, 0.15, 0.85, 0.97] {
+                let out = apply_color([v, v, v], &p, None)[0];
+                assert!(out > 0.0 && out < 1.0, "{v} went to {out} at contrast {contrast}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_contrast_curve_never_inverts() {
+        for k in [-CONTRAST_REACH as f32, -0.2, 0.2, CONTRAST_REACH as f32] {
+            let mut prev = contrast_curve(0.0, k);
+            for i in 1..=2000 {
+                let y = contrast_curve(i as f32 / 2000.0, k);
+                assert!(y >= prev, "k {k}: fell from {prev} to {y} at {}", i as f32 / 2000.0);
+                prev = y;
+            }
+        }
+    }
+
+    /// Contrast is one gain on all three channels, so it must not change channel ratios -
+    /// the old per-channel stretch made every contrast push a saturation push as well.
+    #[test]
+    fn contrast_leaves_channel_ratios_alone() {
+        let p = ColorAdjustments::default().to_kernel_params(ResolvedScalars { contrast: 0.8, ..Default::default() });
+        let input = [0.6f32, 0.3, 0.15];
+        let out = apply_color(input, &p, None);
+        assert!((out[0] / out[1] - input[0] / input[1]).abs() < 1e-5, "{out:?}");
+        assert!((out[2] / out[1] - input[2] / input[1]).abs() < 1e-5, "{out:?}");
+    }
+
+    /// Brightening rolls highlights off instead of clipping them: what was white stays exactly
+    /// white, and two different bright tones stay different.
+    #[test]
+    fn exposure_push_rolls_highlights_off_into_white() {
+        let p = ColorAdjustments::default().to_kernel_params(ResolvedScalars { exposure: 2.0, ..Default::default() });
+        assert!((apply_color([1.0; 3], &p, None)[0] - 1.0).abs() < 1e-5);
+        let a = apply_color([0.8; 3], &p, None)[0];
+        let b = apply_color([0.9; 3], &p, None)[0];
+        assert!(a < b && b < 1.0, "0.8 -> {a}, 0.9 -> {b}");
+    }
+
+    /// The shoulder scales all channels together, so a bright colour keeps its hue rather than
+    /// one channel clipping ahead of the others.
+    #[test]
+    fn exposure_shoulder_keeps_hue() {
+        let p = ColorAdjustments::default().to_kernel_params(ResolvedScalars { exposure: 2.0, ..Default::default() });
+        let input = [0.9f32, 0.6, 0.3];
+        let out = apply_color(input, &p, None);
+        assert!(out.iter().all(|v| *v <= 1.0), "{out:?}");
+        assert!((out[0] / out[2] - input[0] / input[2]).abs() < 1e-4, "{out:?}");
+    }
+
+    /// No jump as the slider leaves zero: the shoulder must fade in, not switch on.
+    #[test]
+    fn exposure_shoulder_is_continuous_at_zero() {
+        let tiny = ColorAdjustments::default().to_kernel_params(ResolvedScalars { exposure: 0.001, ..Default::default() });
+        let out = apply_color([0.95; 3], &tiny, None)[0];
+        assert!((out - 0.95).abs() < 1e-3, "0.95 went to {out} at +0.001 EV");
+    }
+
+    #[test]
+    fn slog3_curve_round_trips_and_hits_its_reference_points() {
+        // Sony's published code values: 18% grey at 420/1023, 90% white at 598/1023.
+        assert!((linear_to_slog3(0.18) - 420.0 / 1023.0).abs() < 1e-5);
+        assert!((linear_to_slog3(0.90) - 598.0 / 1023.0).abs() < 2e-3);
+        for x in [0.05f32, 0.1, 0.16736, 0.2, 0.41, 0.6, 0.9] {
+            assert!((linear_to_slog3(slog3_to_linear(x)) - x).abs() < 1e-5, "{x}");
+        }
+    }
+
+    /// On S-Log3 a stop is a doubling of decoded linear light, applied before the LUT.
+    #[test]
+    fn slog3_exposure_is_a_linear_gain_before_the_lut() {
+        let mut c = ColorAdjustments::default();
+        c.source_slog3 = true;
+        let p = c.to_kernel_params(ResolvedScalars { exposure: 1.0, ..Default::default() });
+        let grey = 420.0 / 1023.0;
+        let out = apply_color([grey; 3], &p, None)[0];
+        assert!((slog3_to_linear(out) / 0.18 - 2.0).abs() < 1e-3, "got {}", slog3_to_linear(out));
+
+        // ...and before the LUT: a LUT that maps everything to its input's red channel would
+        // see the already-exposed value.
+        let identity = Lut3D { size: 2, domain_min: 0.0, domain_max: 1.0,
+            data: vec![0.0,0.0,0.0, 1.0,0.0,0.0, 0.0,1.0,0.0, 1.0,1.0,0.0, 0.0,0.0,1.0, 1.0,0.0,1.0, 0.0,1.0,1.0, 1.0,1.0,1.0], checksum: 0 };
+        let through_lut = apply_color([grey; 3], &p, Some(&identity))[0];
+        assert!((through_lut - out).abs() < 1e-5);
+    }
+
+    #[test]
+    fn slog3_with_no_exposure_is_identity() {
+        let mut c = ColorAdjustments::default();
+        c.source_slog3 = true;
+        let p = c.to_kernel_params(ResolvedScalars::default());
+        for v in [0.1f32, 0.41, 0.9] { assert_eq!(apply_color([v; 3], &p, None)[0], v); }
     }
 
     #[test]

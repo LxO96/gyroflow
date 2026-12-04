@@ -64,6 +64,7 @@ mod spirv_color_tests {
 
     const COLOR_ENABLED: i32 = 1 << 12;
     const HAS_LUT: i32 = 1 << 13;
+    const SOURCE_SLOG3: i32 = 1 << 14;
 
     /// A deliberately non-identity 3x3x3 LUT: channel-swapped, gamma-ish and offset, so a
     /// wrong index order, a wrong interpolation fraction or a `mix()`-style lerp all show up.
@@ -85,9 +86,9 @@ mod spirv_color_tests {
 
     fn params_and_spirv(cp: &ColorKernelParams, has_lut: bool, max_pixel_value: f32) -> SpirvParams {
         let mut p = SpirvParams::default();
-        p.flags = COLOR_ENABLED | if has_lut { HAS_LUT } else { 0 };
+        p.flags = COLOR_ENABLED | if has_lut { HAS_LUT } else { 0 } | if cp.source_slog3 { SOURCE_SLOG3 } else { 0 };
         p.max_pixel_value = max_pixel_value;
-        p.color_params_1 = vec4(cp.exposure_gain, cp.contrast_factor, cp.saturation_factor, cp.lut_strength);
+        p.color_params_1 = vec4(cp.exposure_gain, cp.contrast, cp.saturation_factor, cp.lut_strength);
         p.color_params_2 = vec4(cp.wb_gains[0], cp.wb_gains[1], cp.wb_gains[2], cp.lut_size as f32);
         p.color_params_3 = vec4(cp.domain_min, cp.domain_max, cp.shadows, cp.highlights);
         p
@@ -190,6 +191,25 @@ mod spirv_color_tests {
             let expected = [expected_norm[0] * max, expected_norm[1] * max, expected_norm[2] * max];
             let got = stabilize_spirv::color::apply_color(vec4(raw[0], raw[1], raw[2], 200.0), &coeffs, &sp);
             assert_identical(got, expected, 200.0);
+        }
+    }
+
+    /// S-Log3 sources take exposure through the log curve before the LUT.
+    #[test]
+    fn matches_reference_for_slog3_sources() {
+        let lut = test_lut();
+        let coeffs = crate::stabilization::build_coeffs_buffer(Some(&lut));
+        for &(exposure, contrast) in &[(0.0, 0.0), (1.5, 0.4), (-2.25, -0.8)] {
+            let mut adj = crate::color::ColorAdjustments::default();
+            adj.lut = Some(std::sync::Arc::new(lut.clone()));
+            adj.source_slog3 = true;
+            let cp = adj.to_kernel_params(ResolvedScalars { exposure, contrast, saturation: 0.2, target_kelvin: 6000.0, ..Default::default() });
+            let sp = params_and_spirv(&cp, true, 1.0);
+            for probe in PROBES {
+                let expected = apply_color(*probe, &cp, Some(&lut));
+                let got = stabilize_spirv::color::apply_color(vec4(probe[0], probe[1], probe[2], 1.0), &coeffs, &sp);
+                assert_identical(got, expected, 1.0);
+            }
         }
     }
 
