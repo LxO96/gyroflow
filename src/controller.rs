@@ -227,6 +227,7 @@ pub struct Controller {
     pick_white_balance: qt_method!(fn(&self, img: QImage, x0: f64, y0: f64, x1: f64, y1: f64) -> QJsonObject),
     set_color_enabled: qt_method!(fn(&self, enabled: bool, bake_in_render: bool)),
     load_lut: qt_method!(fn(&mut self, url: QUrl) -> QString),
+    load_builtin_lut_for_source: qt_method!(fn(&mut self) -> QString),
     clear_lut: qt_method!(fn(&mut self)),
     get_lut_name: qt_method!(fn(&self) -> QString),
     get_output_color_space: qt_method!(fn(&self) -> QString),
@@ -1912,33 +1913,56 @@ impl Controller {
         };
         match core::color::parse_cube(&text) {
             Ok(lut) => {
-                {
-                    let mut c = self.stabilizer.color.write();
-                    let name = filesystem::get_filename(&url);
-                    // Only a first guess, and only when the user has not already chosen.
-                    // Loading a second LUT must not silently overwrite a deliberate pick.
-                    if c.output_color_space == core::color::OutputColorSpace::Unspecified {
-                        let guess = core::color::OutputColorSpace::from_lut_name(&name);
-                        c.output_color_space = guess;
-                        // A LUT that names a *display* space is a deliverable-grade LUT, and a
-                        // deliverable is usually watched rather than re-graded - so seed video
-                        // range with it, which is what players assume and what stops the export
-                        // reading hotter than the preview. Same rules as the guess above: only
-                        // while untouched, and visible in the dropdown before anyone exports.
-                        if guess != core::color::OutputColorSpace::Unspecified
-                            && c.output_range == core::color::OutputRange::SameAsSource {
-                            c.output_range = core::color::OutputRange::Limited;
-                        }
-                    }
-                    c.lut = Some(Arc::new(lut));
-                    c.lut_name = Some(name);
-                    c.lut_path = Some(url);
-                }
-                self.request_recompute();
+                let name = filesystem::get_filename(&url);
+                self.install_lut(lut, name, Some(url));
                 QString::default()
             }
             Err(e) => QString::from(e.to_string()),
         }
+    }
+
+    /// Loads the bundled LUT matching the clip's recorded gamma (`core::color::builtin_luts`).
+    /// Returns the LUT's name, or "" when the clip's gamma has no bundled match - the UI then
+    /// falls back to the file dialog.
+    fn load_builtin_lut_for_source(&mut self) -> QString {
+        let settings = {
+            let md = self.stabilizer.gyro.read().file_metadata.read().additional_data.clone();
+            md.get("recording_settings").cloned().unwrap_or(serde_json::Value::Null)
+        };
+        let Some(builtin) = core::color::builtin_luts::for_recording_settings(&settings) else { return QString::default(); };
+        let Some(lut) = builtin.parse() else {
+            ::log::error!("Bundled LUT {} failed to parse", builtin.name);
+            return QString::default();
+        };
+        // No path: it lives in the binary. The project file embeds the data (`lut_data`), which
+        // is what the importer falls back to when `lut_path` is absent.
+        self.install_lut(lut, builtin.name.to_string(), None);
+        QString::from(builtin.name)
+    }
+
+    fn install_lut(&mut self, lut: core::color::Lut3D, name: String, path: Option<String>) {
+        {
+            let mut c = self.stabilizer.color.write();
+            // Only a first guess, and only when the user has not already chosen.
+            // Loading a second LUT must not silently overwrite a deliberate pick.
+            if c.output_color_space == core::color::OutputColorSpace::Unspecified {
+                let guess = core::color::OutputColorSpace::from_lut_name(&name);
+                c.output_color_space = guess;
+                // A LUT that names a *display* space is a deliverable-grade LUT, and a
+                // deliverable is usually watched rather than re-graded - so seed video
+                // range with it, which is what players assume and what stops the export
+                // reading hotter than the preview. Same rules as the guess above: only
+                // while untouched, and visible in the dropdown before anyone exports.
+                if guess != core::color::OutputColorSpace::Unspecified
+                    && c.output_range == core::color::OutputRange::SameAsSource {
+                    c.output_range = core::color::OutputRange::Limited;
+                }
+            }
+            c.lut = Some(Arc::new(lut));
+            c.lut_name = Some(name);
+            c.lut_path = path;
+        }
+        self.request_recompute();
     }
 
     fn clear_lut(&mut self) {

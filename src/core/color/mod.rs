@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright © 2026 Adrian <adrian.eddy at gmail>
 
+pub mod builtin_luts;
 pub mod lut;
 pub mod output_range;
 pub mod picker;

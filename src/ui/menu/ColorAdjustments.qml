@@ -21,6 +21,9 @@ MenuItem {
     property bool bakeInRender: false;
     property string lutName: "";
     property var sourceExposure: ({});
+    // Set while a project or preset is restoring the panel, so the conveniences that belong to
+    // a user ticking Enable - baking into the render, picking a LUT - don't override the file.
+    property bool restoring: false;
 
     function applyEnabled(): void { controller.set_color_enabled(root.colorEnabled, root.bakeInRender); }
 
@@ -89,6 +92,7 @@ MenuItem {
     function loadGyroflow(obj: var): void {
         const c = obj.color;
         if (!c || typeof c !== "object") return;
+        root.restoring = true;
 
         if (typeof c.exposure     !== "undefined") exposureSlider   .value = +c.exposure;
         if (typeof c.contrast     !== "undefined") contrastSlider   .value = +c.contrast;
@@ -103,6 +107,7 @@ MenuItem {
         }
         if (typeof c.enabled         !== "undefined") enableCb.checked = !!c.enabled;
         if (typeof c.bake_in_render  !== "undefined") bakeCb  .checked = !!c.bake_in_render;
+        root.restoring = false;
 
         // The controller is the authority on which LUT is actually loaded - the project JSON
         // only says which one it asked for. They differ when a preset references a .cube that
@@ -155,11 +160,24 @@ MenuItem {
         checked: false;
         onCheckedChanged: {
             root.colorEnabled = checked;
+            // Editing colour means wanting it in the export, so switch baking on with it. It
+            // can still be unticked afterwards for a preview-only grade.
+            if (checked && !root.restoring) bakeCb.checked = true; // applies via bakeCb's handler
             root.applyEnabled();
-            // Turning the section on with no LUT loaded is almost always a prelude to picking
-            // one, so offer the file dialog straight away. Cancelling costs nothing: the panel
-            // stays enabled and every other control still works without a LUT.
-            if (checked && root.lutName.length === 0) lutDialog.open2();
+            if (checked && !root.restoring && root.lutName.length === 0) {
+                // A clip recorded in a log gamma we ship a LUT for (S-Log3/S-Gamut3.Cine) gets
+                // it straight away. Anything else offers the file dialog, since turning the
+                // section on with no LUT is almost always a prelude to picking one. Cancelling
+                // costs nothing: the panel stays enabled and every other control still works.
+                const builtin = controller.load_builtin_lut_for_source();
+                if (builtin.length > 0) {
+                    root.lutName = builtin;
+                    outputSpace.syncFromCore();
+                    outputRange.syncFromCore();
+                } else {
+                    lutDialog.open2();
+                }
+            }
         }
     }
 
