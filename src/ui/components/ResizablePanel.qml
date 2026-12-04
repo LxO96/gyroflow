@@ -21,7 +21,9 @@ Rectangle {
     property real minHeight: 100 * dpiScale;
     property real maxWidth: 10000;
     property real maxHeight: 10000;
-    width:  fixedWidth  > 0? fixedWidth  : (rp.direction === 2 || rp.direction === 3? Math.min(maxWidth,  Math.max(minWidth,  (rpd.active? (rpd.activeTranslation.x * (rp.direction === 3? -1 : 1)) : 0) + lastWidth  + additionalWidth))  : lastWidth);
+    property bool collapsed: false;
+    property real collapsedWidth: 0;
+    width:  fixedWidth  > 0? fixedWidth  : (collapsed && (rp.direction === 2 || rp.direction === 3))? collapsedWidth : (rp.direction === 2 || rp.direction === 3? Math.min(maxWidth,  Math.max(minWidth,  (rpd.active? (rpd.activeTranslation.x * (rp.direction === 3? -1 : 1)) : 0) + lastWidth  + additionalWidth))  : lastWidth);
     height: fixedHeight > 0? fixedHeight : (rp.direction === 0 || rp.direction === 1? Math.min(maxHeight, Math.max(minHeight, (rpd.active? (rpd.activeTranslation.y * (rp.direction === 0? -1 : 1)) : 0) + lastHeight + additionalHeight)) : lastHeight);
     property real additionalWidth: 0;
     property real additionalHeight: 0;
@@ -34,7 +36,8 @@ Rectangle {
 
     Item {
         id: rphr;
-        width:  rp.direction === 2 || rp.direction === 3? 15 * dpiScale : parent.width;
+        visible: !rp.collapsed;
+        width: rp.direction === 2 || rp.direction === 3? 15 * dpiScale : parent.width;
         height: rp.direction === 0 || rp.direction === 1? 15 * dpiScale : parent.height;
         anchors.top: rp.direction == 0? parent.top : undefined;
         anchors.bottom: rp.direction == 1? parent.bottom : undefined;

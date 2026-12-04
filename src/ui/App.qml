@@ -175,11 +175,15 @@ Rectangle {
             visible: !videoArea.fullScreen && !isMobileLayout;
             maxWidth: parent.width - rightPanel.width - 50 * dpiScale;
             implicitWidth: settings.value("leftPanelSize", defaultWidth);
-            onWidthChanged: settings.setValue("leftPanelSize", width);
+            onWidthChanged: if (!collapsed && fixedWidth <= 0) settings.setValue("leftPanelSize", width);
+            collapsible: true;
+            collapsed: settings.value("leftPanelCollapsed", false) === true || settings.value("leftPanelCollapsed", false) === "true";
+            onCollapsedChanged: settings.setValue("leftPanelCollapsed", collapsed);
             Column {
                 width: parent.width;
                 parent: leftPanel;
                 id: gflogo;
+                visible: !leftPanel.collapsed;
 
                 Item {
                     width: parent.width;
